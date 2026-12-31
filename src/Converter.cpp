@@ -1,5 +1,6 @@
 #include "Converter.hpp"
 #include "PixelArt.hpp"
+#include "Shapes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -108,6 +109,10 @@ namespace {
         };
     }
 
+    Color fromHsv(Hsv c);
+
+    constexpr int kLeastSimplify = 1, kMostObjects = 80000;
+
     Hsv toHsv(Color c) {
         float r = c.r / 255.f, g = c.g / 255.f, b = c.b / 255.f;
         float high = std::max({r, g, b}), low = std::min({r, g, b}), d = high - low, h = 0;
@@ -117,9 +122,22 @@ namespace {
             else h = (r - g) / d + 4;
         }
         int hue = static_cast<int>(std::lround(h * 60));
-        if (hue > 180) hue -= 360;  // the game's range is -180 to 180
-        if (hue < -180) hue += 360;
-        return {hue, static_cast<int>(std::lround(high > 0 ? d / high * 100 : 0)), static_cast<int>(std::lround(high * 100))};
+        Hsv const start{hue, static_cast<int>(std::lround(high > 0 ? d / high * 100 : 0)), static_cast<int>(std::lround(high * 100))};
+        // Rounding all three on their own is not always the closest that the game can show.
+        Hsv best = start;
+        int least = 1 << 30;
+        for (int n = 0; n < 27; n++) {
+            Hsv t;
+            t.h = start.h + (n % 3 == 1 ? 1 : n % 3 == 2 ? -1 : 0);
+            t.s = start.s + (n / 3 % 3 == 1 ? 1 : n / 3 % 3 == 2 ? -1 : 0), t.v = start.v + (n / 9 == 1 ? 1 : n / 9 == 2 ? -1 : 0);
+            if (t.s < 0 || t.s > 100 || t.v < 0 || t.v > 100) continue;
+            if (t.h > 180) t.h -= 360;  // the game's range is -180 to 180
+            if (t.h < -180) t.h += 360;
+            auto have = fromHsv(t);
+            int const r1 = have.r - c.r, g1 = have.g - c.g, b1 = have.b - c.b, off = r1 * r1 + g1 * g1 + b1 * b1;
+            if (off < least) least = off, best = t;
+        }
+        return best;
     }
 
     Color fromHsv(Hsv c) {
@@ -871,7 +889,7 @@ namespace {
         return best;
     }
 
-    using Mask = unsigned __int128;  // one bit per color
+    using Mask = unsigned _BitInt(256);  // one bit per color
     static_assert(sizeof(Mask) * 8 >= kMostColors);
     constexpr int kFree = -2;    // a pixel that may be covered by anything
 
@@ -975,12 +993,12 @@ namespace {
                     for (int y = 0; y < wh; y++) {
                         for (int x = 0; x < ww; x++) {
                             int l = window[y * ww + x] = level[(y + y1) * w + x + x1];
-                            if (l >= low && l <= high) present[l >> 7] |= Mask{1} << (l & 127);
+                            if (l >= low && l <= high) present[l >> 8] |= Mask{1} << (l & 255);
                         }
                     }
                     size_t sum = 0;
                     for (int l = low; l <= high; l++) {
-                        if (present[l >> 7] >> (l & 127) & 1) sum += coverOnce(window, ww, wh, l, 0).size();
+                        if (present[l >> 8] >> (l & 255) & 1) sum += coverOnce(window, ww, wh, l, 0).size();
                     }
                     return sum;
                 };
@@ -1369,6 +1387,39 @@ namespace {
         }
     }
 
+    void polishStill(Result& out, double budget, Meter meter);
+    void refine(Result& out, std::vector<Lab> const& original, Meter meter);
+    // How many pixels the last pass may look at. Far more than this finds hardly anything new.
+    double polishFor(size_t pixels) { return std::min(150e6, pixels * 15000.); }
+
+    // Lets others see how far it is. Quick tries only if they are finer than what was there before.
+    constexpr int kPaint = 100000;
+    void showLive(Options const& options, Result const& r, std::vector<int> const& pixels, int rank) {
+        if (!options.live || r.palette.empty()) return;
+        {
+            std::lock_guard hold(options.live->lock);
+            if (rank <= options.live->rank) return;
+            options.live->rank = rank;
+        }
+        std::vector<uint8_t> data(pixels.size() * 4);
+        for (size_t i = 0; i < pixels.size(); i++) {
+            if (pixels[i] < 0) continue;
+            auto const& c = r.palette[pixels[i]];
+            data[i * 4] = c.r, data[i * 4 + 1] = c.g, data[i * 4 + 2] = c.b, data[i * 4 + 3] = 255;
+        }
+        options.live->show(r.width, r.height, std::move(data), false);
+        if (rank < kPaint) return;
+        // Then it is painted once more, one color after the other, the largest first.
+        std::vector<size_t> size(r.palette.size());
+        std::vector<int> order;
+        for (size_t i = 0; i < pixels.size(); i++) {
+            if (pixels[i] >= 0) size[pixels[i]]++, order.push_back(static_cast<int>(i));
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return std::pair(size[pixels[a]], pixels[a]) > std::pair(size[pixels[b]], pixels[b]); });
+        std::lock_guard hold(options.live->lock);
+        options.live->order = std::move(order);
+    }
+
     Result attempt(Image const& image, int detail, Options const& wanted, bool thorough, Meter meter = {}) {
         auto options = wanted;
         // With small pixels the steps do not show, and looking for slopes would take long.
@@ -1377,11 +1428,12 @@ namespace {
         std::vector<std::vector<Lab>> originals;
         if (!quantize({image}, detail, options, out, originals)) return out;
         out.pixels = out.pictures[0];
+        showLive(options, out, out.pixels, thorough ? kPaint : out.width);
         int colors = static_cast<int>(out.palette.size());
         if (options.simplify > 0) {
             std::vector<Lab> tones;
             for (auto const& c : out.palette) tones.push_back(toLab(c));
-            if (options.slopes && (options.autoLevel > kManual ? options.autoLevel < 4 : options.simplify >= 7)) sharpen(out.pixels, out.width, out.height, tones, originals[0]), out.pictures = {out.pixels};
+            if (options.slopes && (options.autoLevel > kManual ? options.autoLevel < (options.shapes ? 6.51f : 4) : options.simplify >= 7)) sharpen(out.pixels, out.width, out.height, tones, originals[0]), out.pictures = {out.pixels};
             auto const target = out.pixels;
             std::vector<std::vector<char>> lines(1);
             if (options.pixelArt) lines[0] = linesIn(target, out.width, out.height, tones);
@@ -1395,14 +1447,16 @@ namespace {
             }
         }
         meter = meter.part(.3, 1);
-        if (!thorough || !options.slopes) out.rects = layered(out.pixels, out.width, out.height, colors, thorough, options.slopes, false, meter);
+        if (!thorough || !options.slopes) out.rects = layered(out.pixels, out.width, out.height, colors, thorough, options.slopes, false, meter.part(0, .85));
         else {
             std::array<std::vector<Rect>, 2> rects;
-            parallel(2, [&](int n) { rects[n] = layered(out.pixels, out.width, out.height, colors, true, true, n == 1, n == 1 ? meter : Meter{}); });
+            parallel(2, [&](int n) { rects[n] = layered(out.pixels, out.width, out.height, colors, true, true, n == 1, n == 1 ? meter.part(0, .85) : Meter{}); });
             if (rects[1].size() < rects[0].size()) std::swap(rects[0], rects[1]);
             out.rects = std::move(rects[0]);
-            fitSlopes(out);
         }
+        if (thorough) polishStill(out, polishFor(out.pixels.size()), meter.part(.85, 1));
+        if (thorough && !options.pixelArt && options.simplify > 0 && !meter.stopped()) refine(out, originals[0], meter.part(.97, 1));
+        if (thorough && options.slopes) fitSlopes(out);
         out.pictures = {out.pixels};
         out.delays = {0};
         finish(out, options);
@@ -1432,8 +1486,7 @@ namespace {
         float error(Result const& result, std::vector<int> const& picture) const {
             std::vector<Lab> tones;
             for (auto const& c : result.palette) tones.push_back(toLab(c));
-            double sum = 0;
-            int count = 0;
+            double sum = 0, count = 0;
             for (int y = 0; y < height; y++) {
                 for (int x = 0; x < width; x++) {
                     int p = picture[(2 * y + 1) * result.height / (2 * height) * result.width + (2 * x + 1) * result.width / (2 * width)];
@@ -1444,7 +1497,7 @@ namespace {
                 }
             }
             // A small character in a movie with nothing around it is not worth more than one with a background.
-            if (movie && count) count = std::max(count, width * height / 2);
+            if (movie && count) count = std::max(count, width * height / 2.);
             return count ? static_cast<float>(std::sqrt(sum / count)) : 0.f;
         }
 
@@ -1469,11 +1522,15 @@ namespace {
     void choose(Image const& image, Options& options, Reference const& reference, double spread, Meter meter) {
         int longest = std::max(image.width, image.height);
         double worth = 400 * std::pow(1.6, std::clamp(options.autoLevel, -3.f, 10.f) - 1) / spread;
-        bool rough = options.autoLevel < 4, sharp = reference.sharp;
+        // For shapes all levels choose from the same tries. So a higher one never ends up with less, as it could when each one looks
+        // around its own first guess.
+        bool const same = options.shapes && options.slopes && !reference.sharp && !reference.movie;
+        bool rough = options.autoLevel < 4 || same, sharp = reference.sharp;
         int const most = std::min(longest, sharp ? kMostPixels : 256);
         struct Try {
             int detail, colors, simplify;
             double score = 0;
+            int objects = 0;
         };
         auto run = [&](std::vector<Try>& tries, Meter part) {
             parallel(static_cast<int>(tries.size()), [&](int i) {
@@ -1483,6 +1540,7 @@ namespace {
                 setup.colors = tries[i].colors, setup.simplify = tries[i].simplify;
                 auto result = attempt(image, tries[i].detail, setup, false);
                 double objects = static_cast<double>(result.rects.size());
+                tries[i].objects = static_cast<int>(result.rects.size());
                 double const missing = !rough || !result.error.empty() ? 0 : 2 * std::max(0.f, reference.lost(result) - .08f);  // blurred edges are a few percent
                 tries[i].score = result.error.empty() ? reference.error(result) / 0.05 * (rough && options.slopes ? std::max(1.f, reference.error(result) / 0.07f) : 1.f) + missing + objects / worth + (objects > options.maxObjects * 1.1 ? 1e6 + objects : 0) : 1e9;
             }, part);
@@ -1499,6 +1557,32 @@ namespace {
             if (rough) tries.push_back({detail, 5, 10});
         }
         if (!sharp && longest <= 256) tries.push_back({longest, 16, 5}), tries.push_back({longest, 5, 7});
+        if (same) {
+            tries.clear();
+            for (int detail : {16, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 176, 200, 226, 256}) {
+                if (detail > longest) continue;
+                for (int simplify : {4, 7, 10, 14, 20}) tries.push_back({detail, 24, simplify});
+                if (detail <= 64) tries.push_back({detail, 5, 10}), tries.push_back({detail, 8, 20});
+            }
+            run(tries, meter);
+            // The best try stays the same over a stretch of levels. Averaged over the levels around this one, the number rises evenly.
+            double sum = 0;
+            std::vector<Try> around;
+            for (int n = -6; n <= 6; n++) {
+                double const other = worth * std::pow(1.6, n / 4.);
+                auto const& t = *std::min_element(tries.begin(), tries.end(), [&](Try const& a, Try const& b) { return a.score + a.objects * (1 / other - 1 / worth) < b.score + b.objects * (1 / other - 1 / worth); });
+                sum += std::log(std::max(1, t.objects)) / 13;
+                around.push_back(t);
+            }
+            // Adding shapes to a smaller start works better than taking many away.
+            auto best = around[0];
+            for (auto const& t : around) {
+                if (t.objects <= std::exp(sum) * 1.05) best = t;
+            }
+            options.detail = best.detail, options.colors = best.colors, options.simplify = best.simplify;
+            options.aim = std::min(options.maxObjects, static_cast<int>(std::min(std::exp(sum), options.autoLevel < 1 ? best.objects * 1.3 : 1e9) * .85));  // the proper way needs fewer than these quick tries
+            return;
+        }
         auto best = run(tries, meter.part(0, .3));
         std::vector<Try> closer{best};
         for (int colors : sharp ? std::vector<int>{} : std::vector<int>{3, 4, 6, 8, 12, 16, 20, 24, 32}) closer.push_back({best.detail, colors, best.simplify});
@@ -1569,6 +1653,15 @@ namespace {
         }
     }
 
+    // One bit for each frame, for long movies.
+    constexpr int kMostShared = 512;
+    using Bits = unsigned _BitInt(kMostShared);
+    int countBits(Bits bits) {
+        int out = 0;
+        for (; bits; bits >>= 64) out += std::popcount(static_cast<uint64_t>(bits));
+        return out;
+    }
+
     // A rectangle that stays for some frames in a row. Frames run in a circle, so `to` can be past the last one.
     struct Span {
         Box box;
@@ -1577,7 +1670,8 @@ namespace {
         int first, last;  // when it has to be there
         // Instead of the four above for objects that may come and go more than once: one bit for each frame.
         uint64_t may = 0, must = 0;
-        bool always(int frames) const { return may ? std::popcount(may) >= frames : to - from + 1 >= frames; }
+        Bits allows = 0, needs = 0;  // the same for more frames
+        bool always(int frames) const { return allows ? countBits(allows) >= frames : may ? std::popcount(may) >= frames : to - from + 1 >= frames; }
     };
     constexpr int kMostScattered = 64;
 
@@ -1829,84 +1923,156 @@ namespace {
     }
 
     // What toggling a set costs. `timeline` says which of the different frames is shown at each step.
-    int togglesOf(uint64_t visible, std::vector<int> const& timeline) {
+    int togglesOf(Bits visible, std::vector<int> const& timeline) {
         int out = !(visible >> timeline[0] & 1);
         for (size_t f = 0; f < timeline.size(); f++) out += (visible >> timeline[f] & 1) != (visible >> timeline[(f + 1) % timeline.size()] & 1);
         return out;
     }
 
-    // Like shareTimes(), for objects that may be there in any frames.
-    void shareScattered(Result& out, std::vector<Span> const& spans, std::vector<int> const& colorOf, std::vector<int> const& timeline) {
+    // An object can be in 10 groups: one for the whole picture, and one if dense areas are spread with Move triggers.
+    constexpr int kMostHiders = 8;
+
+    // Gives every object exactly the times it needs, made from few groups that hide things.
+    void shareHiders(Result& out, std::vector<Span> const& spans, std::vector<int> const& colorOf, std::vector<int> const& timeline) {
         int const frames = static_cast<int>(out.pictures.size());
-        uint64_t const whole = frames == 64 ? ~uint64_t(0) : (uint64_t(1) << frames) - 1;
+        Bits const whole = frames == kMostShared ? ~Bits(0) : (Bits(1) << frames) - 1;
         out.rects.clear();
-        std::vector<uint64_t> chosen{whole};
-        auto place = [&](Span const& s, size_t set) { out.rects.push_back({s.box.x, s.box.y, s.box.w, s.box.h, colorOf[s.level], s.level, static_cast<int>(set)}); };
-        // Many objects have the same needs.
-        std::map<std::pair<uint64_t, uint64_t>, std::vector<Span const*>> kinds;
-        for (auto const& s : spans) {
-            if (s.always(frames)) place(s, 0);
-            else kinds[{s.must, s.may}].push_back(&s);
-        }
-        std::set<uint64_t> wanted;
-        for (auto const& [times, list] : kinds) wanted.insert(times.first), wanted.insert(times.second);
-        for (int a = 0; a < frames; a++) {
-            uint64_t bits = 0;
-            for (int n = 0; n + 1 < frames; n++) wanted.insert(bits |= uint64_t(1) << (a + n) % frames);
-        }
-        auto suits = [](uint64_t set, std::pair<uint64_t, uint64_t> const& times) { return !(times.first & ~set) && !(set & ~times.second); };
-        auto worth = [&](uint64_t set) {
-            int count = 0;
-            for (auto const& [times, list] : kinds) count += suits(set, times) ? static_cast<int>(list.size()) : 0;
-            return count * 2 - togglesOf(set, timeline);
+        struct Kind {
+            Bits must, need;  // when it has to be there and when it has to be hidden
+            std::vector<Span const*> list;
+            std::vector<int> hiders;
         };
-        std::priority_queue<std::pair<int, uint64_t>> queue;
-        for (uint64_t set : wanted) {
-            if (int value = worth(set); value > 0) queue.push({value, set});
+        std::map<std::pair<Bits, Bits>, std::vector<Span const*>> known;
+        std::vector<Span const*> always;
+        for (auto const& s : spans) {
+            if (s.always(frames)) always.push_back(&s);
+            else {
+                Bits must = s.allows ? s.needs : Bits(s.must), may = s.allows ? s.allows : Bits(s.may);
+                for (int n = s.from; !s.may && !s.allows && n <= s.to; n++) may |= Bits(1) << n % frames;
+                for (int n = s.first; !s.may && !s.allows && n <= s.last; n++) must |= Bits(1) << n % frames;
+                known[{must, whole & ~may}].push_back(&s);
+            }
         }
-        while (!queue.empty() && !kinds.empty()) {
-            auto [before, set] = queue.top();
-            queue.pop();
-            int value = worth(set);  // only gets less
-            if (value <= 0) continue;
-            if (value < before && !queue.empty() && value < queue.top().first) {
-                queue.push({value, set});
+        std::vector<Kind> kinds;
+        for (auto& [times, list] : known) kinds.push_back({times.first, times.second, std::move(list), {}});
+
+        // Single frames are the cheapest. Longer stretches are for objects that are hidden most of the time.
+        std::vector<Bits> pool;
+        for (int f = 0; f < frames; f++) pool.push_back(Bits(1) << f);
+        for (int length = 2; length < frames; length *= 2) {
+            for (int start = 0; start < frames; start += length / 2) {
+                Bits bits = 0;
+                for (int n = 0; n < length; n++) bits |= Bits(1) << (start + n) % frames;
+                pool.push_back(bits);
+            }
+        }
+        std::vector<char> gone(pool.size());
+        auto cover = [&](Kind const& kind, std::vector<int>& picked) {
+            picked.clear();
+            Bits left = kind.need;
+            while (left) {
+                int best = -1, most = 0;
+                for (int n = 0; n < static_cast<int>(pool.size()); n++) {
+                    if (gone[n] || pool[n] & kind.must) continue;
+                    if (int count = countBits(pool[n] & left); count > most) most = count, best = n;
+                }
+                if (best < 0) return false;
+                left &= ~pool[best];
+                picked.push_back(best);
+                if (left && picked.size() >= kMostHiders) return false;
+            }
+            return true;
+        };
+        auto priceOf = [&](Bits hidden) { return togglesOf(whole & ~hidden, timeline); };
+        auto price = [&](int n) { return priceOf(pool[n]); };
+        std::vector<int> hard;  // these come and go too often
+        for (int k = 0; k < static_cast<int>(kinds.size()); k++) {
+            if (!cover(kinds[k], kinds[k].hiders)) hard.push_back(k);
+        }
+        // A group made for them pays off if it helps many of them. The others become two objects that take turns.
+        while (!hard.empty()) {
+            Bits best = 0;
+            double most = 0;
+            int const step = std::max<int>(1, static_cast<int>(hard.size()) / 40);
+            for (size_t n = 0; n < hard.size(); n += step) {
+                for (Bits hidden : {kinds[hard[n]].need, whole & ~kinds[hard[n]].must}) {
+                    pool.push_back(hidden), gone.push_back(0);
+                    size_t helped = 0;
+                    std::vector<int> picked;
+                    for (int k : hard) helped += cover(kinds[k], picked) ? kinds[k].list.size() : 0;
+                    pool.pop_back(), gone.pop_back();
+                    if (double value = static_cast<double>(helped) / priceOf(hidden); value > most) most = value, best = hidden;
+                }
+            }
+            if (most > 1) {
+                pool.push_back(best), gone.push_back(0);
+                std::erase_if(hard, [&](int k) { return cover(kinds[k], kinds[k].hiders); });
                 continue;
             }
-            for (auto it = kinds.begin(); it != kinds.end();) {
-                if (!suits(set, it->first)) {
-                    ++it;
+            std::vector<int> next;
+            for (int k : hard) {
+                Kind late = kinds[k];
+                Bits half = 0;
+                int const all = countBits(late.must);
+                for (int f = 0, seen = 0; f < frames && seen < all / 2; f++) {
+                    if (late.must >> f & 1) half |= Bits(1) << f, seen++;
+                }
+                if (!half) {
+                    kinds[k].hiders = {static_cast<int>(pool.size())};
+                    pool.push_back(late.need), gone.push_back(0);
                     continue;
                 }
-                for (auto s : it->second) place(*s, chosen.size());
-                it = kinds.erase(it);
+                // Each is hidden while the other one has to be there, which leaves fewer and longer gaps.
+                Bits early = 0;
+                for (int f = 0; f < frames && (early & half) != half; f++) early |= Bits(1) << f;
+                kinds[k].must = half, kinds[k].need |= whole & ~early;
+                late.must &= ~half, late.need |= early;
+                late.hiders.clear();
+                kinds.push_back(std::move(late));
+                next.push_back(k), next.push_back(static_cast<int>(kinds.size()) - 1);
             }
-            chosen.push_back(set);
+            hard = std::move(next);
+            std::erase_if(hard, [&](int k) { return cover(kinds[k], kinds[k].hiders); });
         }
-        // The rest: several objects at times that exist already, or times of their own.
-        for (auto const& [times, list] : kinds) {
-            std::vector<size_t> parts;
-            uint64_t left = times.first;
-            while (left) {
-                size_t best = 0;
-                int most = 0;
-                for (size_t n = 1; n < chosen.size(); n++) {
-                    if (chosen[n] & ~times.second) continue;
-                    if (int count = std::popcount(chosen[n] & left); count > most) most = count, best = n;
+        // Leaves out what the others can do as well, the most expensive first.
+        std::vector<int> order(pool.size());
+        for (int n = 0; n < static_cast<int>(order.size()); n++) order[n] = n;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return std::pair(price(a), countBits(pool[a])) > std::pair(price(b), countBits(pool[b])); });
+        for (int n : order) {
+            gone[n] = 1;
+            std::vector<std::pair<Kind*, std::vector<int>>> changed;
+            bool fine = true;
+            for (auto& kind : kinds) {
+                if (std::find(kind.hiders.begin(), kind.hiders.end(), n) == kind.hiders.end()) continue;
+                std::vector<int> other;
+                if (!(fine = cover(kind, other))) break;
+                changed.push_back({&kind, std::move(other)});
+            }
+            if (!fine) gone[n] = 0;
+            else for (auto& [kind, other] : changed) kind->hiders = std::move(other);
+        }
+
+        std::vector<int> number(pool.size(), -1);
+        out.hiders.clear(), out.hidersOf = {{}}, out.sets = {std::vector<char>(frames, 1)};
+        auto place = [&](Span const& s, int set) { out.rects.push_back({s.box.x, s.box.y, s.box.w, s.box.h, colorOf[s.level], s.level, set}); };
+        for (auto s : always) place(*s, 0);
+        std::map<std::vector<int>, int> sets;
+        for (auto& kind : kinds) {
+            std::sort(kind.hiders.begin(), kind.hiders.end());
+            auto [it, fresh] = sets.try_emplace(kind.hiders, static_cast<int>(out.sets.size()));
+            if (fresh) {
+                out.sets.emplace_back(frames, 1), out.hidersOf.emplace_back();
+                for (int n : kind.hiders) {
+                    if (number[n] < 0) {
+                        number[n] = static_cast<int>(out.hiders.size());
+                        out.hiders.emplace_back(frames);
+                        for (int f = 0; f < frames; f++) out.hiders.back()[f] = pool[n] >> f & 1;
+                    }
+                    out.hidersOf.back().push_back(number[n]);
+                    for (int f = 0; f < frames; f++) out.sets.back()[f] &= !(pool[n] >> f & 1);
                 }
-                if (!most) break;
-                left &= ~chosen[best];
-                parts.push_back(best);
             }
-            if (left || (parts.size() - 1) * list.size() > static_cast<size_t>(togglesOf(times.first, timeline))) parts = {chosen.size()}, chosen.push_back(times.first);
-            for (auto s : list) {
-                for (size_t part : parts) place(*s, part);
-            }
-        }
-        out.sets.clear();
-        for (uint64_t set : chosen) {
-            out.sets.emplace_back(frames);
-            for (int f = 0; f < frames; f++) out.sets.back()[f] = set >> f & 1;
+            for (auto s : kind.list) place(*s, it->second);
         }
         std::stable_sort(out.rects.begin(), out.rects.end(), [](Rect const& a, Rect const& b) { return a.layer < b.layer; });
     }
@@ -1915,10 +2081,488 @@ namespace {
     void countTriggers(Result& out, std::vector<int> const& timeline) {
         size_t const steps = timeline.size();
         out.triggers = static_cast<int>(steps) + 2;
-        for (auto const& visible : out.sets) {
-            out.triggers += !visible[timeline[0]];
-            for (size_t f = 0; f < steps; f++) out.triggers += visible[timeline[f]] != visible[timeline[(f + 1) % steps]];
+        for (auto const& hidden : out.hiders) {
+            out.triggers += hidden[timeline[0]];
+            for (size_t f = 0; f < steps; f++) out.triggers += hidden[timeline[f]] != hidden[timeline[(f + 1) % steps]];
         }
+    }
+
+    // An object on its way to the final result. Every one has a height of its own, whatever its color.
+    struct Piece {
+        Box box;
+        int color;
+        double z;
+        Bits times;       // when it is there
+        Bits spare = 0;   // when it could be there as well without being seen
+        bool gone = false;
+    };
+
+    // Joins objects wherever two of one color can become a single one, at any height and across frames. Each step keeps
+    // every pixel of every frame as it is. Between such steps objects change their shape for free, which opens new ways.
+    struct Polish {
+        std::vector<Piece>& pieces;
+        std::vector<std::vector<int>> const& pictures;
+        int w, h;
+        std::vector<std::vector<int>> stacks;  // for each pixel of each frame, from the bottom up
+        double work = 0;
+        uint32_t seed = 12345;
+
+        Polish(std::vector<Piece>& all, std::vector<std::vector<int>> const& frames, int width, int height) : pieces(all), pictures(frames), w(width), h(height) {
+            stacks.resize(frames.size() * w * h);
+            for (int n = 0; n < static_cast<int>(pieces.size()); n++) add(n);
+        }
+        uint32_t random(uint32_t below) {
+            seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+            return seed % below;
+        }
+        template <class Action>
+        void eachTime(Bits times, Action&& action) {
+            for (int f = 0; f < static_cast<int>(pictures.size()); f++) {
+                if (times >> f & 1) action(f);
+            }
+        }
+        // Stops as soon as the action returns false.
+        template <class Action>
+        bool eachCell(Box const& box, Bits times, Action&& action) {
+            bool fine = true;
+            for (int f = 0; f < static_cast<int>(pictures.size()) && fine; f++) {
+                if (!(times >> f & 1)) continue;
+                size_t const base = static_cast<size_t>(f) * w * h;
+                if (box.turned) {
+                    eachPixel(box, [&](int x, int y) { fine = fine && action(base + y * w + x, f, y * w + x); });
+                    continue;
+                }
+                for (int y = box.y; y < box.y + box.h && fine; y++) {
+                    for (int x = box.x; x < box.x + box.w && fine; x++) work++, fine = action(base + y * w + x, f, y * w + x);
+                }
+            }
+            return fine;
+        }
+        void add(int n) {
+            eachCell(pieces[n].box, pieces[n].times, [&](size_t cell, int, int) {
+                auto& stack = stacks[cell];
+                auto at = stack.end();
+                // The same height happens. Then their number decides, here as well as in the final order.
+                while (at != stack.begin() && (pieces[at[-1]].z > pieces[n].z || (pieces[at[-1]].z == pieces[n].z && at[-1] > n))) --at;
+                stack.insert(at, n);
+                return true;
+            });
+        }
+        void take(int n) {
+            eachCell(pieces[n].box, pieces[n].times, [&](size_t cell, int, int) {
+                auto& stack = stacks[cell];
+                stack.erase(std::find(stack.begin(), stack.end(), n));
+                return true;
+            });
+        }
+        // Whether the pixel would look different without it.
+        bool needed(size_t cell, int n) const {
+            auto const& stack = stacks[cell];
+            return stack.back() == n && (stack.size() < 2 || pieces[stack[stack.size() - 2]].color != pieces[n].color);
+        }
+        // Finds a height at which such an object could take the place of a and b.
+        bool fits(Box const& box, Bits times, int color, int a, int b, double& z) {
+            constexpr double kFar = 1e18;
+            double low = -kFar, high = kFar;
+            if (!eachCell(box, times, [&](size_t cell, int f, int i) {
+                int want = pictures[f][i];
+                if (want < 0) return false;
+                auto const& stack = stacks[cell];
+                int top = static_cast<int>(stack.size()) - 1;
+                while (top >= 0 && (stack[top] == a || stack[top] == b)) top--;
+                if (want == color) {
+                    if (top >= 0 && pieces[stack[top]].color != color) low = std::max(low, pieces[stack[top]].z);
+                }
+                else high = std::min(high, pieces[stack[top]].z);
+                return low < high;
+            })) return false;
+            double old = pieces[a].z;
+            if (old > low && old < high) z = old;
+            else if (low <= -kFar && high >= kFar) z = 0;
+            else z = low <= -kFar ? high - 1 : high >= kFar ? low + 1 : low + (high - low) / 2;
+            return z > low && z < high;
+        }
+        // Makes it as small and as short as what it is needed for. Without any need, it goes.
+        bool shrink(int n) {
+            auto& p = pieces[n];
+            int x1 = w, y1 = h, x2 = -1, y2 = -1;
+            Bits times = 0;
+            eachCell(p.box, p.times, [&](size_t cell, int f, int i) {
+                if (needed(cell, n)) x1 = std::min(x1, i % w), x2 = std::max(x2, i % w), y1 = std::min(y1, i / w), y2 = std::max(y2, i / w), times |= Bits(1) << f;
+                return true;
+            });
+            if (x2 < 0) {
+                take(n), p.gone = true;
+                return true;
+            }
+            Box box = p.box;
+            if (!box.turned) box = {x1, y1, x2 - x1 + 1, y2 - y1 + 1};
+            if (times != p.times || box.x != p.box.x || box.y != p.box.y || box.w != p.box.w || box.h != p.box.h) take(n), p.box = box, p.times = times, add(n);
+            return false;
+        }
+        void around(int n, std::vector<int>& out) {
+            out.clear();
+            eachCell(pieces[n].box, pieces[n].times, [&](size_t cell, int, int) {
+                for (int other : stacks[cell]) {
+                    if (other != n && (out.empty() || out.back() != other)) out.push_back(other);
+                }
+                return true;
+            });
+            std::sort(out.begin(), out.end());
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+        }
+        static Box both(Box const& a, Box const& b) {
+            int x = std::min(a.x, b.x), y = std::min(a.y, b.y);
+            return {x, y, std::max(a.x + a.w, b.x + b.w) - x, std::max(a.y + a.h, b.y + b.h) - y};
+        }
+
+        void run(double budget, Meter meter) {
+            std::vector<int> touching;
+            auto settle = [&](int n) {
+                around(n, touching);
+                auto const others = touching;
+                for (int other : others) shrink(other);
+            };
+            while (work < budget && !meter.stopped()) {
+                // Heights get close to each other, so they are spread out again.
+                std::vector<int> order;
+                for (int n = 0; n < static_cast<int>(pieces.size()); n++) {
+                    if (!pieces[n].gone) order.push_back(n);
+                }
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pieces[a].z < pieces[b].z; });
+                double before = 0, z = 0;
+                for (int n : order) {
+                    if (pieces[n].z != before) before = pieces[n].z, z++;
+                    pieces[n].z = z;
+                }
+                std::map<int, std::vector<int>> colors;
+                for (int n : order) {
+                    if (!pieces[n].box.turned) colors[pieces[n].color].push_back(n);
+                }
+                for (size_t n = order.size(); n > 1; n--) std::swap(order[n - 1], order[random(static_cast<uint32_t>(n))]);
+                for (int a : order) {
+                    if (work >= budget || meter.stopped()) break;
+                    if (pieces[a].gone || pieces[a].box.turned) continue;
+                    if (shrink(a)) continue;
+                    // The closest ones of its color.
+                    std::vector<std::pair<int, int>> close;
+                    for (int b : colors[pieces[a].color]) {
+                        if (b == a || pieces[b].gone) continue;
+                        auto const &p = pieces[a].box, &q = pieces[b].box;
+                        auto box = both(p, q);
+                        int waste = box.w * box.h - p.w * p.h - q.w * q.h;
+                        close.push_back({waste, b});
+                    }
+                    size_t const tries = std::min<size_t>(close.size(), 14);
+                    std::partial_sort(close.begin(), close.begin() + tries, close.end());
+                    bool joined = false;
+                    for (size_t n = 0; n < tries && !joined; n++) {
+                        int b = close[n].second;
+                        auto box = both(pieces[a].box, pieces[b].box);
+                        Bits times = pieces[a].times | pieces[b].times;
+                        double height = 0;
+                        if (!fits(box, times, pieces[a].color, a, b, height)) continue;
+                        take(a), take(b);
+                        pieces[b].gone = true;
+                        pieces[a].box = box, pieces[a].times = times, pieces[a].z = height;
+                        add(a);
+                        settle(a);
+                        joined = true;
+                    }
+                    if (joined) continue;
+                    // No luck: grow into some direction, and let the others give way.
+                    Box best = pieces[a].box;
+                    double height = pieces[a].z;
+                    int const side = static_cast<int>(random(4));
+                    for (int step = 1; step <= 64; step *= 2) {
+                        Box box = best;
+                        if (side == 0) box.x -= step, box.w += step;
+                        if (side == 1) box.w += step;
+                        if (side == 2) box.y -= step, box.h += step;
+                        if (side == 3) box.h += step;
+                        double z2 = 0;
+                        if (box.x < 0 || box.y < 0 || box.x + box.w > w || box.y + box.h > h || !fits(box, pieces[a].times, pieces[a].color, a, a, z2)) break;
+                        best = box, height = z2;
+                    }
+                    if (best.w != pieces[a].box.w || best.h != pieces[a].box.h) {
+                        take(a);
+                        pieces[a].box = best, pieces[a].z = height;
+                        add(a);
+                        settle(a);
+                    }
+                }
+                meter.set(work / budget);
+            }
+            for (int n = 0; n < static_cast<int>(pieces.size()); n++) {
+                if (!pieces[n].gone) shrink(n);
+            }
+            std::erase_if(pieces, [](Piece const& p) { return p.gone; });
+        }
+    };
+
+    std::vector<Piece> piecesOf(Result const& out) {
+        std::vector<Piece> pieces;
+        for (auto const& r : out.rects) {
+            Bits times = out.sets.empty() ? Bits(1) : Bits(0);
+            for (size_t f = 0; !out.sets.empty() && f < out.sets[r.set].size(); f++) times |= Bits(out.sets[r.set][f] != 0) << f;
+            pieces.push_back({{r.x, r.y, r.w, r.h, r.turned}, r.color, static_cast<double>(r.layer), times});
+        }
+        return pieces;
+    }
+
+    // Gives rectangles, which come from the bottom up, layers. Only what really overlaps needs an order.
+    void setLayers(std::vector<Rect>& rects, int w, int h) {
+        std::vector<int> top(static_cast<size_t>(w) * h);
+        for (auto& r : rects) {
+            r.layer = 0;
+            // Turned ones also touch the pixels next to them.
+            auto touched = [&](auto&& action) {
+                Rect wide = r;
+                if (wide.turned) wide.x--, wide.y--, wide.w += 2, wide.h += 2;
+                eachPixel(wide, [&](int x, int y) {
+                    if (x >= 0 && y >= 0 && x < w && y < h) action(top[y * w + x]);
+                });
+            };
+            touched([&](int& t) { r.layer = std::max(r.layer, t); });
+            touched([&](int& t) { t = r.layer + 1; });
+        }
+        std::stable_sort(rects.begin(), rects.end(), [](Rect const& a, Rect const& b) { return a.layer < b.layer; });
+    }
+
+    // The color of an area. Where most of it is flat, that one color is it, or a bit of a dark line would make white turn gray.
+    Lab mainColor(std::vector<Lab> const& colors) {
+        std::vector<float> parts(colors.size());
+        auto middle = [&](float Lab::* part) {
+            for (size_t i = 0; i < colors.size(); i++) parts[i] = colors[i].*part;
+            std::nth_element(parts.begin(), parts.begin() + parts.size() / 2, parts.end());
+            return parts[parts.size() / 2];
+        };
+        Lab const center{middle(&Lab::l), middle(&Lab::a), middle(&Lab::b)};
+        Lab out;
+        for (float close : {.02f, .06f, 9.f}) {
+            double l = 0, a = 0, b = 0;
+            size_t count = 0;
+            for (auto const& c : colors) {
+                if (distance(c, center) <= close * close) l += c.l, a += c.a, b += c.b, count++;
+            }
+            if (count * 2 < colors.size() || !count) continue;
+            out = {static_cast<float>(l / count), static_cast<float>(a / count), static_cast<float>(b / count)};
+            break;
+        }
+        return out;
+    }
+
+    // Every object can have a color of its own for free, so each one takes what fits the places where it can be seen. Its sides
+    // move to where they come closest to the original. That brings a picture closer without any more objects.
+    void refine(Result& out, std::vector<Lab> const& original, Meter meter) {
+        constexpr float kHole = 1;
+        int const w = out.width, h = out.height;
+        auto& rects = out.rects;
+        auto const solid = out.pixels;
+        std::stable_sort(rects.begin(), rects.end(), [](Rect const& a, Rect const& b) { return a.layer < b.layer; });
+        std::vector<Lab> tones;
+        for (auto const& r : rects) tones.push_back(toLab(out.palette[r.color]));
+        std::vector<std::vector<int>> stacks(static_cast<size_t>(w) * h);  // from the bottom up
+        for (int n = 0; n < static_cast<int>(rects.size()); n++) eachPixel(rects[n], [&](int x, int y) { stacks[y * w + x].push_back(n); });
+        std::vector<Lab> visible;
+        auto cost = [&](int i, int n) { return solid[i] < 0 ? n < 0 ? 0 : kHole : n < 0 ? kHole : distance(tones[n], original[i]); };
+        // Takes away what hardly helps and puts it on top where the picture is furthest off. The number stays the same.
+        uint32_t seed = 12345;
+        auto random = [&](int below) {
+            seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+            return static_cast<int>(seed % static_cast<uint32_t>(std::max(1, below)));
+        };
+        double work = 0;
+        double const most = w * h > 150000 ? 0 : 8e8;
+        auto moveSome = [&](int amount) {
+            std::vector<std::array<double, 7>> sums(static_cast<size_t>(w + 1) * (h + 1));  // what it costs now, the colors, their squares, solid, clear
+            std::vector<double> loss;
+            std::vector<double> along(static_cast<size_t>(w) * h);
+            for (int step = 0; step < amount && work < most && !meter.stopped(); step++) {
+                loss.assign(rects.size(), 0);
+                double total = 0;
+                for (int y = 0; y < h; y++) {
+                    std::array<double, 7> row{};
+                    for (int x = 0; x < w; x++) {
+                        int i = y * w + x;
+                        auto const& stack = stacks[i];
+                        int top = stack.empty() ? -1 : stack.back();
+                        double now = cost(i, top);
+                        if (top >= 0) loss[top] += cost(i, stack.size() > 1 ? stack[stack.size() - 2] : -1) - now;
+                        along[i] = total += now;
+                        row[0] += now;
+                        if (auto const& o = original[i]; solid[i] >= 0) row[1] += o.l, row[2] += o.a, row[3] += o.b, row[4] += o.l * o.l + o.a * o.a + o.b * o.b, row[5]++;
+                        else row[6]++;
+                        for (int k = 0; k < 7; k++) sums[(y + 1) * (w + 1) + x + 1][k] = sums[y * (w + 1) + x + 1][k] + row[k];
+                    }
+                }
+                work += w * h * 12.;
+                // How much closer it gets with one more rectangle there, in its best color.
+                auto gain = [&](Rect const& r) {
+                    std::array<double, 7> in;
+                    auto const &a = sums[r.y * (w + 1) + r.x], &b = sums[r.y * (w + 1) + r.x + r.w], &c = sums[(r.y + r.h) * (w + 1) + r.x], &e = sums[(r.y + r.h) * (w + 1) + r.x + r.w];
+                    for (int k = 0; k < 7; k++) in[k] = e[k] - b[k] - c[k] + a[k];
+                    if (in[5] < 1) return -1.;
+                    return in[0] - (in[4] - (in[1] * in[1] + in[2] * in[2] + in[3] * in[3]) / in[5]) - in[6] * kHole;
+                };
+                Rect best{0, 0, 1, 1};
+                double top = 0;
+                for (int start = 0; start < 24; start++) {
+                    int i = static_cast<int>(std::lower_bound(along.begin(), along.end(), total * random(1 << 20) / (1 << 20)) - along.begin());
+                    i = std::min(i, w * h - 1);
+                    Rect r{i % w, i / w, 1, 1};
+                    double now = gain(r);
+                    for (bool better = true; better;) {
+                        better = false;
+                        Rect next = r;
+                        for (int side = 0; side < 4; side++) {
+                            for (int by : {-2, -1, 1, 2, 4, 8, 16}) {
+                                Rect t = r;
+                                if (side == 0) t.x -= by;
+                                if (side == 2) t.y -= by;
+                                (side < 2 ? t.w : t.h) += by;
+                                if (t.w < 1 || t.h < 1 || t.x < 0 || t.y < 0 || t.x + t.w > w || t.y + t.h > h) continue;
+                                if (double g = gain(t); g > now + 1e-7) now = g, next = t, better = true;
+                            }
+                        }
+                        r = next;
+                    }
+                    if (now > top) top = now, best = r;
+                }
+                work += 24 * 6 * 28 * 10;
+                int weak = static_cast<int>(std::min_element(loss.begin(), loss.end()) - loss.begin());
+                if (top < loss[weak] * 1.1 + 1e-4) {
+                    if (step > 8) break;
+                    continue;
+                }
+                // The new one takes the number of the old one, so everything above that moves down by one.
+                eachPixel(rects[weak], [&](int x, int y) { std::erase(stacks[y * w + x], weak); });
+                int const last = static_cast<int>(rects.size()) - 1;
+                for (auto& stack : stacks) {
+                    for (int& n : stack) n -= n > weak;
+                }
+                work += w * h * 4.;
+                rects.erase(rects.begin() + weak), tones.erase(tones.begin() + weak);
+                best.color = 0;
+                rects.push_back(best);
+                double l = 0, a = 0, b = 0, count = 0;
+                eachPixel(best, [&](int x, int y) {
+                    if (int i = y * w + x; solid[i] >= 0) l += original[i].l, a += original[i].a, b += original[i].b, count++;
+                });
+                tones.push_back({static_cast<float>(l / count), static_cast<float>(a / count), static_cast<float>(b / count)});
+                eachPixel(best, [&](int x, int y) { stacks[y * w + x].push_back(last); });
+            }
+        };
+        constexpr int rounds = 6;
+        for (int round = 0; round < rounds && !meter.stopped(); round++) {
+            meter.set(static_cast<double>(round) / rounds);
+            bool changed = false;
+            if (most > 0 && (round == 2 || round == 4)) moveSome(static_cast<int>(rects.size() / 2)), changed = true;
+            for (int n = 0; n < static_cast<int>(rects.size()); n++) {
+                auto& r = rects[n];
+                visible.clear();
+                eachPixel(r, [&](int x, int y) {
+                    int i = y * w + x;
+                    if (stacks[i].back() == n && solid[i] >= 0) visible.push_back(original[i]);
+                });
+                if (!visible.empty()) tones[n] = toLab(fromHsv(toHsv(fromLab(mainColor(visible)))));
+                if (r.turned) continue;
+                for (int side = 0; side < 4; side++) {
+                    int best = 0;
+                    float least = -1e-4f;
+                    for (int by : {-4, -2, -1, 1, 2, 4}) {
+                        int const size = side < 2 ? r.w : r.h;
+                        if (size + by < 1) continue;
+                        // The strip that comes or goes.
+                        Rect s = r;
+                        int const wide = std::abs(by);
+                        if (side == 0) s.x = by > 0 ? r.x - wide : r.x, s.w = wide;
+                        if (side == 1) s.x = by > 0 ? r.x + r.w : r.x + r.w - wide, s.w = wide;
+                        if (side == 2) s.y = by > 0 ? r.y - wide : r.y, s.h = wide;
+                        if (side == 3) s.y = by > 0 ? r.y + r.h : r.y + r.h - wide, s.h = wide;
+                        if (s.x < 0 || s.y < 0 || s.x + s.w > w || s.y + s.h > h) continue;
+                        float change = 0;
+                        eachPixel(s, [&](int x, int y) {
+                            int i = y * w + x;
+                            auto const& stack = stacks[i];
+                            int top = stack.empty() ? -1 : stack.back();
+                            if (by > 0 && top < n) change += cost(i, n) - cost(i, top);
+                            if (by < 0 && top == n) change += cost(i, stack.size() > 1 ? stack[stack.size() - 2] : -1) - cost(i, n);
+                        });
+                        if (change < least) least = change, best = by;
+                    }
+                    if (!best) continue;
+                    changed = true;
+                    eachPixel(r, [&](int x, int y) { std::erase(stacks[y * w + x], n); });
+                    if (side == 0) r.x -= best;
+                    if (side == 2) r.y -= best;
+                    (side < 2 ? r.w : r.h) += best;
+                    eachPixel(r, [&](int x, int y) {
+                        auto& stack = stacks[y * w + x];
+                        stack.insert(std::lower_bound(stack.begin(), stack.end(), n), n);
+                    });
+                }
+            }
+            if (!changed && round) break;
+        }
+        std::vector<char> seen(rects.size());
+        for (auto const& stack : stacks) {
+            if (!stack.empty()) seen[stack.back()] = 1;
+        }
+        std::vector<Rect> kept;
+        out.palette.clear(), out.tones.clear();
+        std::map<std::array<int, 3>, int> known;
+        for (size_t n = 0; n < rects.size(); n++) {
+            if (!seen[n]) continue;
+            auto tone = toHsv(fromLab(tones[n]));
+            auto [it, fresh] = known.try_emplace({tone.h, tone.s, tone.v}, static_cast<int>(out.palette.size()));
+            if (fresh) out.palette.push_back(fromHsv(tone)), out.tones.push_back(tone);
+            kept.push_back(rects[n]);
+            kept.back().color = it->second;
+        }
+        rects = std::move(kept);
+        setLayers(rects, w, h);
+        out.pixels = draw(out);
+    }
+    // For a still. Works on the rectangles before slopes get their exact ends.
+    void polishStill(Result& out, double budget, Meter meter) {
+        auto pieces = piecesOf(out);
+        std::vector<std::vector<int>> const pictures{out.pixels};
+        Polish polish{pieces, pictures, out.width, out.height};
+        polish.run(budget, meter);
+        std::stable_sort(pieces.begin(), pieces.end(), [](Piece const& a, Piece const& b) { return a.z < b.z; });
+        std::vector<Rect> rects;
+        for (auto const& p : pieces) rects.push_back({p.box.x, p.box.y, p.box.w, p.box.h, p.color, 0, 0, p.box.turned});
+        setLayers(rects, out.width, out.height);        // Never trade a single pixel for fewer objects.
+        std::swap(out.rects, rects);
+        if (draw(out) != out.pixels) std::swap(out.rects, rects);
+    }
+
+    // For a movie of different frames.
+    void polishMovie(Result& out, std::vector<int> const& timeline, double budget, Meter meter) {
+        auto pieces = piecesOf(out);
+        Polish polish{pieces, out.pictures, out.width, out.height};
+        polish.run(budget, meter);
+        if (meter.stopped()) return;
+        std::stable_sort(pieces.begin(), pieces.end(), [](Piece const& a, Piece const& b) { return a.z < b.z; });
+        Polish done{pieces, out.pictures, out.width, out.height};
+        std::vector<Span> spans;
+        std::vector<int> colorOf;
+        int const frames = static_cast<int>(out.pictures.size());
+        for (auto& p : pieces) {
+            for (int f = 0; f < frames; f++) {
+                if (p.times >> f & 1) continue;
+                if (done.eachCell(p.box, Bits(1) << f, [&](size_t cell, int, int i) {
+                    int want = out.pictures[f][i];
+                    return want >= 0 && (want == p.color || done.pieces[done.stacks[cell].back()].z > p.z);
+                })) p.spare |= Bits(1) << f;
+            }
+            Span s{p.box, static_cast<int>(colorOf.size()), 0, 0, 0, 0};
+            s.needs = p.times, s.allows = p.times | p.spare;
+            spans.push_back(s), colorOf.push_back(p.color);
+        }
+        shareHiders(out, spans, colorOf, timeline);
+        countTriggers(out, timeline);
     }
 
     // Splits a movie into objects that each stay for as many frames as they fit.
@@ -1947,7 +2591,15 @@ namespace {
             parallel(count * 2, [&](int l) { parts[l] = coverOverTime(levels, w, l, thorough, scattered, tally, weight(l)); });
             std::vector<Span> spans;
             for (auto const& part : parts) spans.insert(spans.end(), part.begin(), part.end());
-            scattered ? shareScattered(out, spans, colorOf, timeline) : shareTimes(out, spans, colorOf);
+            if (frames <= kMostShared) shareHiders(out, spans, colorOf, timeline);
+            else {
+                shareTimes(out, spans, colorOf);
+                out.hiders.clear(), out.hidersOf = {{}};
+                for (size_t n = 1; n < out.sets.size(); n++) {
+                    out.hidersOf.push_back({static_cast<int>(out.hiders.size())}), out.hiders.push_back(out.sets[n]);
+                    for (char& c : out.hiders.back()) c = !c;
+                }
+            }
             countTriggers(out, timeline);
         };
         std::vector<std::vector<int>> levels(frames);
@@ -1969,8 +2621,15 @@ namespace {
         if (thorough) {
             auto plain = out;
             parallel(frames, [&](int f) { if (!meter.stopped()) levels[f] = movePatches(out.pictures[f], levels[f], w, h, count); }, meter.part(.4, .5));
-            build(levels, scattered, meter.part(.5, 1));
+            build(levels, scattered, meter.part(.5, .8));
             if (plain.rects.size() + plain.triggers <= out.rects.size() + out.triggers) out = std::move(plain);
+            if (frames <= kMostShared && !meter.stopped()) {
+                auto before = out;
+                polishMovie(out, timeline, polishFor(static_cast<size_t>(w) * h * frames), meter.part(.8, 1));
+                bool exact = !meter.stopped();
+                for (int f = 0; f < frames && exact; f++) exact = draw(out, f) == out.pictures[f];
+                if (!exact || before.rects.size() + before.triggers <= out.rects.size() + out.triggers) out = std::move(before);
+            }
         }
 
         // Only what really overlaps needs an order, which keeps the game's Z order numbers small.
@@ -2013,6 +2672,11 @@ namespace {
         for (auto const& set : different.sets) {
             out.sets.emplace_back();
             for (int f : timeline) out.sets.back().push_back(set[f]);
+        }
+        out.hidersOf = different.hidersOf, out.hiders.clear();
+        for (auto const& hidden : different.hiders) {
+            out.hiders.emplace_back();
+            for (int f : timeline) out.hiders.back().push_back(hidden[f]);
         }
     }
 
@@ -2107,6 +2771,47 @@ namespace {
         }
     }
 
+    // Every frame leaves out small things on its own, so a pixel that rests could come and go. Where the original keeps its color for
+    // a while, it is now either left out all that time or not at all. True if anything changed.
+    bool holdStill(Result& out, std::vector<std::vector<int>> const& targets) {
+        int const frames = static_cast<int>(out.pictures.size());
+        if (frames < 2) return false;
+        std::atomic<bool> any = false;
+        parallel(out.height, [&](int y) {
+            std::vector<int> time(out.palette.size() + 1);
+            for (int i = y * out.width; i < (y + 1) * out.width; i++) {
+                // The movie starts over, so a stretch may go on from the last frame to the first.
+                int first = 0;
+                while (first < frames && targets[first][i] == targets[(first + frames - 1) % frames][i]) first++;
+                if (first == frames) first = 0;
+                for (int n = 0; n < frames;) {
+                    int const color = targets[(first + n) % frames][i], start = n;
+                    int all = 0, best = color;
+                    bool same = true;
+                    for (; n < frames && targets[(first + n) % frames][i] == color; n++) {
+                        int const f = (first + n) % frames, shown = out.pictures[f][i];
+                        same &= shown == out.pictures[(first + start) % frames][i];
+                        time[shown + 1] += out.delays[f], all += out.delays[f];
+                    }
+                    if (!same) {
+                        if (time[color + 1] < all * .05f) {
+                            for (int k = start; k < n; k++) {
+                                if (int c = out.pictures[(first + k) % frames][i]; time[c + 1] > time[best + 1]) best = c;
+                            }
+                        }
+                        any = true;
+                    }
+                    for (int k = start; k < n; k++) {
+                        int& shown = out.pictures[(first + k) % frames][i];
+                        time[shown + 1] = 0;
+                        if (!same) shown = best;
+                    }
+                }
+            }
+        });
+        return any;
+    }
+
     Result attemptMovie(std::vector<Image> const& images, std::vector<int> const& delays, int detail, Options const& options, bool thorough, Meter meter) {
         Result out;
         std::vector<std::vector<Lab>> originals;
@@ -2125,6 +2830,7 @@ namespace {
             for (size_t f = 0; f < out.pictures.size(); f++) ignoreSmallChanges(out.pictures[f], shared, out.width, out.height, tones, options.simplify * 0.04f, lines.empty() ? std::vector<char>{} : lines[f]);
         }
         joinFrames(out, targets, lines);
+        showLive(options, out, out.pictures[0], thorough ? kPaint : 50000);
         meter.set(.1);
         auto stop = [&] {
             if (meter.stopped()) out.error = "Stopped.";
@@ -2142,6 +2848,8 @@ namespace {
             if (!dropWeakOverTime(out, targets, tones, options.simplify * 0.04f, lines)) break;
             joinFrames(out, targets, lines);
         }
+        // Only where the pixels are the original ones. In a smaller picture they are mixed anyway, and this would cost many objects.
+        if (options.simplify > 0 && out.width == images[0].width && out.height == images[0].height && holdStill(out, targets)) joinFrames(out, targets, lines);
         composeOverTime(out, order, thorough, reuse, meter.part(thorough ? .5 : .6, 1));
         if (stop()) return out;
         out.pixels = out.pictures[0];
@@ -2291,6 +2999,66 @@ namespace {
         }
     }
 
+    // Cutting something out by hand or by program leaves specks of nothing inside. Those get the color around them.
+    void fillSpecks(Image& image) {
+        int const w = image.width, h = image.height;
+        size_t const most = std::max(3, std::max(w, h) / 45);
+        auto clear = [&](int i) { return image.rgba[i * 4ull + 3] < 128; };
+        std::vector<char> seen(static_cast<size_t>(w) * h);
+        std::vector<int> speck;
+        for (int start = 0; start < w * h; start++) {
+            if (seen[start] || !clear(start)) continue;
+            speck = {start}, seen[start] = 1;
+            bool edge = false;
+            int sum[3] = {}, count = 0;
+            for (size_t n = 0; n < speck.size(); n++) {
+                int const x = speck[n] % w, y = speck[n] / w;
+                for (int k = 0; k < 8; k++) {
+                    int const nx = x + (k < 3 ? -1 : k < 5 ? 0 : 1), ny = y + (k < 3 ? k - 1 : k < 5 ? (k - 3) * 2 - 1 : k - 6);
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) { edge = true; continue; }
+                    int const i = ny * w + nx;
+                    if (!clear(i)) for (int q = 0; q < 3; q++) sum[q] += image.rgba[i * 4ull + q], count += q == 0;
+                    else if (!seen[i]) seen[i] = 1, speck.push_back(i);
+                }
+            }
+            if (edge || speck.size() > most || !count) continue;
+            for (int i : speck) {
+                for (int q = 0; q < 3; q++) image.rgba[i * 4ull + q] = static_cast<uint8_t>(sum[q] / count);
+                image.rgba[i * 4ull + 3] = 255;
+            }
+        }
+    }
+
+    // Goes from rectangles to shapes, looking at the original in a size that shows a bit more than the rectangles do.
+    void useShapes(Result& result, std::vector<Image> const& images, std::vector<int> const& delays, int aim, Live* live, Meter meter) {
+        int const own = std::max(images[0].width, images[0].height), now = std::max(result.width, result.height);
+        size_t const frames = result.pictures.size();
+        int size = std::min(own, frames > 1 ? std::clamp(now, 96, 200) : std::clamp(now * 3 / 2, 200, 360));
+        // Every place in every frame takes memory and time.
+        constexpr double kMostPlaces = 1.8e6;
+        if (double places = static_cast<double>(size) * size * std::min(images[0].width, images[0].height) / own * frames; places > kMostPlaces) size = static_cast<int>(size * std::sqrt(kMostPlaces / places));
+        if (size < 48) return;
+        // Which frame of the original each picture stands for.
+        std::vector<Image> originals, finer;
+        int time = 0, start = 0;
+        size_t f = 0;
+        std::vector<size_t> from;
+        for (size_t n = 0; n < frames; n++) {
+            while (f + 1 < images.size() && start + delays[f] <= time) start += delays[f++];
+            originals.push_back(shrink(images[f], size)), from.push_back(f);
+            if (n < result.delays.size()) time += result.delays[n];
+        }
+        for (auto const& image : originals) {
+            if (image.width != originals[0].width || image.height != originals[0].height) return;
+        }
+        double const larger = std::min(2., std::sqrt(2.6e6 / (static_cast<double>(originals[0].width) * originals[0].height * frames)));
+        if (larger > 1.2) {
+            int const w = static_cast<int>(originals[0].width * larger), h = static_cast<int>(originals[0].height * larger);
+            for (size_t n = 0; n < frames; n++) finer.push_back(resample(images[from[n]], w, h));
+        }
+        fitShapes(result, originals, finer, aim, frames > 1 ? 6e8 : 2e8, [&](double share) { meter.set(share); }, [&] { return meter.stopped(); }, live);
+    }
+
     Image enlargedBack(Image const& image, int scale) {
         Image native{image.width / scale, image.height / scale, {}};
         for (int y = 0; y < native.height; y++) {
@@ -2302,6 +3070,9 @@ namespace {
         return native;
     }
 }
+
+Hsv closestTone(Color color) { return toHsv(color); }
+Color colorOf(Hsv tone) { return fromHsv(tone); }
 
 Image shrink(Image const& image, int longest) {
     double ratio = static_cast<double>(longest) / std::max(image.width, image.height);
@@ -2365,6 +3136,7 @@ Result convert(Animation const& source, Options const& wanted, std::atomic<float
     }
     else if (options.removeBackground) cutFrames(images), removeBackground(images, options.clearGaps, scale <= 1);
     crop(images);
+    bool const everything = options.autoLevel > 10.5f;
     // Decisions are made on the busiest of a few frames. The first one may be empty or fading in.
     int busiest = 0;
     size_t most = 0;
@@ -2378,6 +3150,13 @@ Result convert(Animation const& source, Options const& wanted, std::atomic<float
     // The high levels are for clarity: more pixels are allowed, small text counts, and all edges stay exact.
     bool still = images.size() == 1, sharp = still && options.autoLevel > 6.5f;
     if (still && options.autoLevel >= 8) options.slopes = false;
+    // Shapes at any angle can only come close, never be exact. So the high levels and enlarged pixel art do without them.
+    bool const shapes = options.shapes && !options.pixelArt && !everything && options.autoLevel < 8 && scale <= 1 && std::max(images[0].width, images[0].height) > 64;
+    if (shapes) {
+        bar.to = .5f;
+        for (auto& image : images) fillSpecks(image);
+        if (options.live) options.live->until = .5f;
+    }
     Reference reference(images[busiest], sharp ? kMostPixels : 400);
     reference.movie = !still;
     // A staircase is what pixel art should look like. In animations, objects that stay are worth more than slopes.
@@ -2388,25 +3167,30 @@ Result convert(Animation const& source, Options const& wanted, std::atomic<float
         int cap = still ? level >= 8 ? 128 : level > 6.5f ? 96 : 32 : level >= 8 ? 96 : level > 6.5f ? 64 : 32;
         return colorsNeeded(images, least, cap, level >= 8 ? .02f : level > 6.5f ? .03f : .055f);
     };
-    if (options.autoLevel > kManual) {
+    if (everything) {
+        // Nothing to choose: all pixels, all colors, and only what nobody could see is left out.
+        options.detail = still ? kMostPixels : kMostMovieArt, options.colors = kMostColors, options.simplify = kLeastSimplify, options.slopes = false;
+        options.maxObjects = std::min(options.maxObjects, kMostObjects);
+    }
+    else if (options.autoLevel > kManual) {
         if (sharp) options.colors = enoughColors(16);
         auto single = options;
         single.maxObjects = std::max(20, static_cast<int>(options.maxObjects / (1 + 0.15 * (images.size() - 1))));
         choose(images[busiest], single, reference, std::sqrt(static_cast<double>(images.size())), images.size() > 1 ? bar.part(.04, .3) : bar.part(.02, options.slopes ? .55 : .9));
-        options.detail = single.detail, options.colors = single.colors, options.simplify = single.simplify;
+        options.aim = single.aim, options.detail = single.detail, options.colors = single.colors, options.simplify = single.simplify;
         if (bar.stopped()) {
             failed.error = "Stopped.";
             return failed;
         }
     }
 
-    if (!sharp && options.autoLevel >= 4) options.colors = enoughColors(options.colors);
+    if (!sharp && !everything && options.autoLevel >= 4 && !(still && shapes && options.slopes)) options.colors = enoughColors(options.colors);
 
     // How often it takes to meet a limit is not known before, so every try then gets a part of what is left of the bar.
     Meter stage;
     auto next = [&](double share) {
         float now = progress ? progress->load() : 0;
-        stage = {progress, now, now + (1 - now) * static_cast<float>(share)};
+        stage = {progress, now, now + std::max(0.f, bar.to - now) * static_cast<float>(share)};
     };
     auto make = [&](int detail, bool thorough) {
         return images.size() > 1 ? attemptMovie(images, delays, detail, options, thorough, stage) : attempt(images[0], detail, options, thorough, stage);
@@ -2423,17 +3207,33 @@ Result convert(Animation const& source, Options const& wanted, std::atomic<float
         }
     }
     // Pixel art without a limit has only one possible size, so there is nothing to try first.
-    bool const settled = images.size() == 1 || (options.pixelArt && options.maxObjects == std::numeric_limits<int>::max());
+    bool settled = images.size() == 1 || (options.pixelArt && options.maxObjects == std::numeric_limits<int>::max());
+    // Made only a little smaller, thin lines and edges become ragged. So at the high levels a movie keeps its size if that is close.
+    if (int const own = std::max(images[0].width, images[0].height); !still && options.autoLevel >= 8 && own <= kMostKeptMovie && detail * 5 >= own * 4) detail = full = own;
+    if (everything) settled = true;  // the size is given, and trying it out first would double the time
+    if (everything && still) {
+        // A large photo can be too much for the game. Quick tries tell how much has to go, the thorough one is only done once.
+        // First a bit more of what hardly shows, and only then the size.
+        for (int tries = 0; tries < 8 && !bar.stopped(); tries++) {
+            next(.12);
+            auto quick = make(detail, false);
+            if (!quick.error.empty() || fits(quick, 1.03)) break;
+            if (options.simplify < 4) options.simplify++;
+            else detail = std::max(1, static_cast<int>(detail * std::min(.95, std::sqrt(options.maxObjects / static_cast<double>(quick.rects.size())))));
+        }
+    }
     next(!settled || options.maxObjects < std::numeric_limits<int>::max() ? .3 : 1);
-    auto result = make(detail, settled);
+    auto result = make(detail, settled && (still || !everything));
     // The size was chosen by looking at one frame. If the whole movie turns out far more expensive, a smaller one is the better deal.
     double const fair = 1000 * std::pow(1.6, std::clamp(options.autoLevel, -3.f, 10.f) - 1);
-    while (!still && options.autoLevel > kManual && result.error.empty() && detail > 80 && result.rects.size() > fair) {
+    while (!still && !everything && options.autoLevel > kManual && result.error.empty() && detail > 80 && result.rects.size() > fair) {
         detail = full = std::max(80, static_cast<int>(detail * std::clamp(std::sqrt(fair / result.rects.size()), .6, .9)));
         next(.3);
         result = make(detail, false);
     }
     if (result.error.empty() && fits(result, 1.06) && !settled) next(1), result = make(detail, true);
+    // Up there every pixel stays, so rather leave out a bit more of what hardly shows.
+    while (everything && !still && result.error.empty() && !fits(result, 1) && options.simplify < 4) options.simplify++, next(.5), result = make(detail, false);
     while (result.error.empty() && !fits(result, 1)) {
         // Find the most detail that fits with quick tries, then do that one properly.
         // Quick tries need a few percent more objects than the proper one.
@@ -2463,6 +3263,16 @@ Result convert(Animation const& source, Options const& wanted, std::atomic<float
         }
         break;
     }
+    if (shapes && result.error.empty()) {
+        auto const rest = Meter{progress, .5f, 1};
+        rest.set(0);
+        useShapes(result, images, delays, options.aim, options.live.get(), rest);
+        if (rest.stopped()) {
+            failed.error = "Stopped.";
+            return failed;
+        }
+    }
+    bar.to = 1;
     bar.set(1);
     result.reduced = detail < full;
     result.pixelSize = pixelSize;

@@ -1,7 +1,9 @@
 #include "Place.hpp"
+#include "Spread.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <unordered_set>
 
 using namespace geode::prelude;
@@ -31,6 +33,69 @@ namespace {
 
     int turnedPieces(float length, float unit) {
         return std::max(1, static_cast<int>(std::ceil(length * unit / kLongest)));
+    }
+
+    struct Piece {
+        int id;
+        pix::Hsv tone;
+        int order;
+        int set;
+        float x, y;  // final GD coordinates
+        float w, h;
+        float rotation;
+    };
+
+    std::vector<Piece> buildPieces(pix::Result const& picture, float unit, float left, float bottom) {
+        std::vector<Piece> out;
+        float const height = picture.height * unit;
+        auto push = [&](int id, pix::Hsv const& tone, int order, int set, float x, float y, float w, float h, float rotation) {
+            out.push_back({id, tone, order, set, left + x, bottom + height - y, w, h, rotation});
+        };
+        // These come in the right order already.
+        for (auto const& s : picture.shapes) {
+            int across = s.kind ? 1 : turnedPieces(s.w, unit), down = s.kind ? 1 : turnedPieces(s.h, unit);
+            float const angle = s.turn / 180 * 3.14159265f, c = std::cos(angle), n = std::sin(angle);
+            for (int i = 0; i < across; i++) {
+                for (int j = 0; j < down; j++) {
+                    float u = s.w * ((i + .5f) / across - .5f), v = s.h * ((j + .5f) / down - .5f);
+                    push(pix::kShapes[s.kind], s.tone, s.layer, s.set, (s.x + u * c - v * n) * unit, (s.y + u * n + v * c) * unit, s.w * unit / across, s.h * unit / down, s.turn);
+                }
+            }
+        }
+        if (!picture.shapes.empty()) return out;
+
+        std::vector<pix::Rect const*> order;
+        order.reserve(picture.rects.size());
+        for (auto const& r : picture.rects) order.push_back(&r);
+        std::stable_sort(order.begin(), order.end(), [](pix::Rect const* a, pix::Rect const* b) { return a->layer < b->layer; });
+        for (auto one : order) {
+            auto const& r = *one;
+            auto write = [&](float x, float y, float w, float h, float rotation) {
+                push(kSquare, picture.tones[r.color], r.layer, r.set, x, y, w, h, rotation);
+            };
+            if (r.turned) {
+                // Turned clockwise by 45 degrees, its width runs along x + y (right and down) and its height along x - y.
+                auto size = sizeOf(r);
+                int across = turnedPieces(size.width, unit), down = turnedPieces(size.height, unit);
+                float u1 = r.x - r.grow[0], u2 = r.x + r.w - 1 + r.grow[1], v1 = r.y - r.grow[2], v2 = r.y + r.h - 1 + r.grow[3];
+                for (int i = 0; i < across; i++) {
+                    for (int j = 0; j < down; j++) {
+                        float u = u1 + (u2 - u1) * (i + .5f) / across, v = v1 + (v2 - v1) * (j + .5f) / down;
+                        write(((u + v) / 2 + .5f) * unit, ((u - v) / 2 + .5f) * unit, size.width * unit / across, size.height * unit / down, 45);
+                    }
+                }
+                continue;
+            }
+            int across = piecesOf(r.w, unit), down = piecesOf(r.h, unit);
+            for (int i = 0; i < across; i++) {
+                for (int j = 0; j < down; j++) {
+                    int x1 = r.x + r.w * i / across, x2 = r.x + r.w * (i + 1) / across;
+                    int y1 = r.y + r.h * j / down, y2 = r.y + r.h * (j + 1) / down;
+                    write((x1 + x2) * unit / 2, (y1 + y2) * unit / 2, (x2 - x1) * unit, (y2 - y1) * unit, 0);
+                }
+            }
+        }
+        return out;
     }
 
     // Groups that must not be given out: the low ones, which people use for their own things, and those that a trigger
@@ -71,20 +136,53 @@ namespace {
 }
 
 namespace pix {
-    int countObjects(Result const& picture, float blocks) {
+    int countObjects(Result const& picture, float blocks, bool spread) {
+        if (picture.width <= 0 || picture.height <= 0) return 0;
         float unit = unitOf(picture, blocks);
-        int count = 0;
-        for (auto const& r : picture.rects) count += r.turned ? turnedPieces(sizeOf(r).width, unit) * turnedPieces(sizeOf(r).height, unit) : piecesOf(r.w, unit) * piecesOf(r.h, unit);
-        return count + picture.triggers;
+        if (!spread) {
+            int count = 0;
+            for (auto const& s : picture.shapes) count += s.kind ? 1 : turnedPieces(s.w, unit) * turnedPieces(s.h, unit);
+            if (picture.shapes.empty()) for (auto const& r : picture.rects) count += r.turned ? turnedPieces(sizeOf(r).width, unit) * turnedPieces(sizeOf(r).height, unit) : piecesOf(r.w, unit) * piecesOf(r.h, unit);
+            return count + picture.triggers;
+        }
+        auto pieces = buildPieces(picture, unit, 0.f, 0.f);
+        std::vector<Point> points;
+        points.reserve(pieces.size());
+        for (auto const& p : pieces) points.push_back({p.x, p.y});
+        auto plan = planSpread(points);
+        int extra = plan.moveTriggers();
+        if (extra > 0 && picture.delays.size() <= 1) extra++;  // one activator Spawn trigger for still images
+        return static_cast<int>(pieces.size()) + picture.triggers + extra;
     }
 
-    geode::Result<int> place(EditorUI* ui, Result const& picture, float blocks) {
+    geode::Result<int> place(EditorUI* ui, Result const& picture, float blocks, bool spread) {
         auto layer = ui->m_editorLayer;
         if (layer->m_playbackMode != PlaybackMode::Not) return Err("Stop the playtest first.");
-        if (picture.rects.empty()) return Err("There is nothing to place.");
+        if (picture.rects.empty() && picture.shapes.empty()) return Err("There is nothing to place.");
 
         int channel = layer->getNextColorChannel();
         if (channel < 1 || channel > 999) return Err("This level has no free color channel left.");
+
+        float unit = unitOf(picture, blocks);
+        auto win = CCDirector::sharedDirector()->getWinSize();
+        auto middle = layer->m_objectLayer->convertToNodeSpace(ccp(win.width / 2, win.height / 2));
+        // Bottom left corner on the grid.
+        float left = std::round((middle.x - picture.width * unit / 2) / kBlock) * kBlock;
+        float bottom = std::round((middle.y - kGroundOffset - picture.height * unit / 2) / kBlock) * kBlock;
+
+        auto pieces = buildPieces(picture, unit, left, bottom);
+        SpreadPlan plan;
+        if (spread) {
+            std::vector<Point> points;
+            points.reserve(pieces.size());
+            for (auto const& p : pieces) points.push_back({p.x, p.y});
+            plan = planSpread(points);
+        }
+        else {
+            plan.bucket.assign(pieces.size(), 0);
+            plan.offsets = {{0, 0}};
+        }
+
         auto taken = reservedGroups(layer);
         bool enough = true;
         auto newGroup = [&] {
@@ -94,104 +192,115 @@ namespace pix {
         };
         int frames = static_cast<int>(picture.delays.size());
         bool moves = frames > 1;
+        bool scattered = plan.scattered();
         int group = newGroup();               // the whole picture, to move it around
-        std::vector<int> setGroups, steps;    // one for each set of objects, one for each frame
-        for (size_t n = 0; moves && n < picture.sets.size(); n++) setGroups.push_back(n ? newGroup() : 0);
+        std::vector<int> hideGroups, steps;   // some that hide objects in some frames, and one for each frame
+        for (size_t n = 0; moves && n < picture.hiders.size(); n++) hideGroups.push_back(newGroup());
         for (int f = 0; moves && f < frames; f++) steps.push_back(newGroup());
-        int begin = moves ? newGroup() : 0;
+        int begin = (moves || scattered) ? newGroup() : 0;
+        std::vector<int> scatterGroups(plan.offsets.size(), 0);
+        for (size_t b = 1; b < plan.offsets.size(); b++) scatterGroups[b] = newGroup();
         if (!enough) return Err("This level has not enough free groups left.");
+
         // Later frames get an editor layer of their own, so the first one stays visible while building.
+        // Spawn-triggered triggers get their own layer as well.
         int hidden = 0;
-        if (moves) {
+        if (moves || scattered) {
             for (auto object : CCArrayExt<GameObject*>(layer->m_objects)) hidden = std::max<int>(hidden, object->m_editorLayer);
             hidden = std::max<int>(hidden, layer->m_currentLayer) + 1;
         }
-
-        float unit = unitOf(picture, blocks);
-        auto win = CCDirector::sharedDirector()->getWinSize();
-        auto middle = layer->m_objectLayer->convertToNodeSpace(ccp(win.width / 2, win.height / 2));
-        // Bottom left corner on the grid.
-        float left = std::round((middle.x - picture.width * unit / 2) / kBlock) * kBlock;
-        float bottom = std::round((middle.y - kGroundOffset - picture.height * unit / 2) / kBlock) * kBlock;
+        int triggerLayer = moves ? hidden + 1 : hidden;
 
         std::string objects;
         // From the bottom up, so that every Z layer gets a slice of the picture.
-        std::vector<Rect const*> order;
-        for (auto const& r : picture.rects) order.push_back(&r);
-        std::stable_sort(order.begin(), order.end(), [](Rect const* a, Rect const* b) { return a->layer < b->layer; });
-        int const total = countObjects(picture, blocks) - picture.triggers;
+        int const total = static_cast<int>(pieces.size());
         int below = 0;
-        for (auto one : order) {
-            auto const& r = *one;
-            auto const& tone = picture.tones[r.color];
-            auto hsv = fmt::format("{}a{:.2f}a{:.2f}a0a0", tone.h, tone.s / 100.f, tone.v / 100.f);
-            // Everything in units, y down from the top of the picture.
-            auto write = [&](float x, float y, float w, float h, int rotation) {
-                // 21/22 channels, 41-44 HSV, 24/25 Z layer and order, 121 no touch, 64/67 no fade or enter effect, 128/129 size
-                fmt::format_to(
-                    std::back_inserter(objects),
-                    "1,{},2,{:.4f},3,{:.4f},21,{},22,{},41,1,42,1,43,{},44,{},24,{},25,{},121,1,64,1,67,1,128,{:.3f},129,{:.3f}",
-                    kSquare, left + x, bottom + picture.height * unit - y, channel, channel, hsv, hsv,
-                    zLayerOf(below++, total), r.layer + 1, std::ceil((w + kOverlap) / kBlock * 1000) / 1000, std::ceil((h + kOverlap) / kBlock * 1000) / 1000
-                );
-                if (rotation) fmt::format_to(std::back_inserter(objects), ",6,{}", rotation);
-                fmt::format_to(std::back_inserter(objects), ",57,{}", group);
-                if (moves && r.set) {
-                    fmt::format_to(std::back_inserter(objects), ".{}", setGroups[r.set]);
-                    if (!picture.sets[r.set][0]) fmt::format_to(std::back_inserter(objects), ",20,{}", hidden);
-                }
-                objects += ';';
-            };
-            if (r.turned) {
-                // Turned clockwise by 45 degrees, its width runs along x + y (right and down) and its height along x - y.
-                auto size = sizeOf(r);
-                int across = turnedPieces(size.width, unit), down = turnedPieces(size.height, unit);
-                float u1 = r.x - r.grow[0], u2 = r.x + r.w - 1 + r.grow[1], v1 = r.y - r.grow[2], v2 = r.y + r.h - 1 + r.grow[3];
-                for (int i = 0; i < across; i++) {
-                    for (int j = 0; j < down; j++) {
-                        float u = u1 + (u2 - u1) * (i + .5f) / across, v = v1 + (v2 - v1) * (j + .5f) / down;
-                        write(((u + v) / 2 + .5f) * unit, ((u - v) / 2 + .5f) * unit, size.width * unit / across, size.height * unit / down, 45);
-                    }
-                }
-                continue;
+        float maxArtY = bottom + picture.height * unit;
+        for (size_t idx = 0; idx < pieces.size(); idx++) {
+            auto const& p = pieces[idx];
+            int const b = plan.bucket[idx];
+            auto const off = plan.offsets[b];
+            double const px = static_cast<double>(p.x) + off.dx;
+            double const py = static_cast<double>(p.y) + off.dy;
+            maxArtY = std::max(maxArtY, static_cast<float>(py));
+
+            auto hsv = fmt::format("{}a{:.2f}a{:.2f}a0a0", p.tone.h, p.tone.s / 100.f, p.tone.v / 100.f);
+            // 21/22 channels, 41-44 HSV, 24/25 Z layer and order, 121 no touch, 64/67 no fade or enter effect, 128/129 size
+            fmt::format_to(
+                std::back_inserter(objects),
+                "1,{},2,{:.4f},3,{:.4f},21,{},22,{},41,1,42,1,43,{},44,{},24,{},25,{},121,1,64,1,67,1,128,{:.3f},129,{:.3f}",
+                p.id, px, py, channel, channel, hsv, hsv,
+                zLayerOf(below++, total), p.order + 1, std::ceil((p.w + kOverlap) / kBlock * 1000) / 1000, std::ceil((p.h + kOverlap) / kBlock * 1000) / 1000
+            );
+            if (p.rotation != 0) fmt::format_to(std::back_inserter(objects), ",6,{}", p.rotation);
+            fmt::format_to(std::back_inserter(objects), ",57,{}", group);
+            if (b > 0) fmt::format_to(std::back_inserter(objects), ".{}", scatterGroups[b]);
+            if (moves && p.set) {
+                for (int hider : picture.hidersOf[p.set]) fmt::format_to(std::back_inserter(objects), ".{}", hideGroups[hider]);
+                if (!picture.sets[p.set][0]) fmt::format_to(std::back_inserter(objects), ",20,{}", hidden);
             }
-            int across = piecesOf(r.w, unit), down = piecesOf(r.h, unit);
-            for (int i = 0; i < across; i++) {
-                for (int j = 0; j < down; j++) {
-                    int x1 = r.x + r.w * i / across, x2 = r.x + r.w * (i + 1) / across;
-                    int y1 = r.y + r.h * j / down, y2 = r.y + r.h * (j + 1) / down;
-                    write((x1 + x2) * unit / 2, (y1 + y2) * unit / 2, (x2 - x1) * unit, (y2 - y1) * unit, 0);
-                }
-            }
+            objects += ';';
         }
 
-        if (moves) {
-            // One trigger waits for the player. It hides all later frames and starts the loop. The loop shows the first frame
-            // and starts every other one at its own time, so rounding never adds up and the speed stays that of the GIF.
-            float x = std::max(15.f, left - 600.f), y = std::max(bottom + picture.height * unit, 300.f) + 60.f;
-            auto trigger = [&](std::string const& what, int in) {
-                // 62 spawn triggered, 87 multi trigger, 20 editor layer. Where these are makes no difference, so all of them
-                // sit in one spot next to the first one, on a layer of their own.
-                fmt::format_to(std::back_inserter(objects), "1,{},2,{:.1f},3,{:.1f},36,1", what.substr(0, 4), in ? x + kBlock : x, y);
-                if (in) fmt::format_to(std::back_inserter(objects), ",57,{},62,1,87,1,20,{}", in, hidden + 1);
-                objects += what.substr(4) + ";";
-            };
-            auto toggle = [&](int set, bool on, int in) { trigger(fmt::format("1049,51,{}{}", setGroups[set], on ? ",56,1" : ""), in); };
-            // The game looks at triggers 240 times a second. Aiming between two of these moments always hits the same one.
-            auto spawn = [&](int target, int time, int in) { trigger(fmt::format("1268,51,{},63,{:.4f}", target, std::max(0., (std::round(time * 0.24) - 0.5) / 240)), in); };
-            spawn(begin, 0, 0);
-            for (size_t n = 1; n < picture.sets.size(); n++) {
-                if (!picture.sets[n][0]) toggle(static_cast<int>(n), false, begin);
-            }
-            spawn(steps[0], 0, begin);
-            int time = 0;
-            for (int f = 0; f < frames; f++) {
-                auto before = (f + frames - 1) % frames;
-                for (size_t n = 1; n < picture.sets.size(); n++) {
-                    if (picture.sets[n][f] != picture.sets[n][before]) toggle(static_cast<int>(n), picture.sets[n][f], steps[f]);
+        if (moves || scattered) {
+            // One trigger waits for the player. It snaps any scattered buckets back into place, and for animations
+            // hides all later frames and starts the loop.
+            float const x = std::max(15.f, left - 600.f);
+            float const y = std::max(bottom + picture.height * unit, 300.f) + 60.f;
+            // Spawn-triggered triggers can sit anywhere: keep them outside the art's cells and spaced out to avoid section lag.
+            float const gridX = x + kBlock;
+            float const gridY = (gridX <= left - 4 * kSpreadMargin)
+                ? y
+                : std::ceil((maxArtY + kSpreadMargin) / kBlock) * kBlock;
+            int spawnedIndex = 0;
+
+            auto trigger = [&](int id, std::string const& props, int in, bool multi) {
+                float tx = x, ty = y;
+                if (in) {
+                    if (spread) {
+                        auto pos = spreadTriggerPos(gridX, gridY, spawnedIndex++);
+                        tx = pos.x, ty = pos.y;
+                    }
+                    else {
+                        tx = x + kBlock, ty = y;
+                    }
                 }
-                time += picture.delays[f];
-                spawn(steps[(f + 1) % frames], time, steps[0]);
+                // 36 is trigger, 57 group, 62 spawn triggered, 87 multi trigger, 20 editor layer
+                fmt::format_to(std::back_inserter(objects), "1,{},2,{:.1f},3,{:.1f},36,1", id, tx, ty);
+                if (in) fmt::format_to(std::back_inserter(objects), ",57,{},62,1{},20,{}", in, multi ? ",87,1" : "", triggerLayer);
+                objects += props;
+                objects += ';';
+            };
+            auto toggle = [&](size_t hider, bool on, int in) {
+                trigger(1049, fmt::format(",51,{}{}", hideGroups[hider], on ? ",56,1" : ""), in, true);
+            };
+            // The game looks at triggers 240 times a second. Aiming between two of these moments always hits the same one.
+            auto spawn = [&](int target, int time, int in) {
+                trigger(1268, fmt::format(",51,{},63,{:.4f}", target, std::max(0., (std::round(time * 0.24) - 0.5) / 240)), in, true);
+            };
+
+            spawn(begin, 0, 0);
+            for (size_t b = 1; b < plan.offsets.size(); b++) {
+                auto const off = plan.offsets[b];
+                std::string props = fmt::format(",51,{},10,0", scatterGroups[b]);
+                if (off.dx != 0) fmt::format_to(std::back_inserter(props), ",28,{}", -off.dx);
+                if (off.dy != 0) fmt::format_to(std::back_inserter(props), ",29,{}", -off.dy);
+                trigger(kMoveTrigger, props, begin, false);
+            }
+            if (moves) {
+                for (size_t n = 0; n < picture.hiders.size(); n++) {
+                    if (picture.hiders[n][0]) toggle(n, false, begin);
+                }
+                spawn(steps[0], 0, begin);
+                int time = 0;
+                for (int f = 0; f < frames; f++) {
+                    auto before = (f + frames - 1) % frames;
+                    for (size_t n = 0; n < picture.hiders.size(); n++) {
+                        if (picture.hiders[n][f] != picture.hiders[n][before]) toggle(n, !picture.hiders[n][f], steps[f]);
+                    }
+                    time += picture.delays[f];
+                    spawn(steps[(f + 1) % frames], time, steps[0]);
+                }
             }
         }
 
@@ -208,7 +317,8 @@ namespace pix {
         ui->updateButtons();
         ui->updateObjectInfoLabel();
         int count = placed->count();
-        log::info("placed {} of {} objects, {} frames, {} triggers, channel {}, group {}", count, countObjects(picture, blocks), frames, picture.triggers, channel, group);
+        log::info("placed {} of {} objects, {} frames, {} triggers, {} spread buckets, channel {}, group {}",
+            count, countObjects(picture, blocks, spread), frames, picture.triggers, plan.offsets.size(), channel, group);
         return Ok(count);
     }
 }

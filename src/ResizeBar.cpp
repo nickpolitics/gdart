@@ -12,16 +12,18 @@ namespace {
     constexpr float kSeam = 0.002f;    // keeps the tiny overlap that hides hairlines
 
     bool isArt(GameObject* object) {
-        return object->m_objectID == pix::kSquare && object->m_isNoTouch;
+        return std::ranges::contains(pix::kShapes, object->m_objectID) && object->m_isNoTouch;
     }
 }
 
 bool ResizeBar::canResize(EditorUI* ui) {
     int count = 0;
     for (auto object : CCArrayExt<GameObject*>(ui->m_selectedObjects)) {
-        if (isArt(object) && ++count > 1) return true;
+        // Scattered art uses Move triggers with fixed offsets; naive resizing would desync them.
+        if (object->m_objectID == pix::kMoveTrigger) return false;
+        if (isArt(object)) count++;
     }
-    return false;
+    return count > 1;
 }
 
 void ResizeBar::show(EditorUI* ui) {

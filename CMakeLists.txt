@@ -3,9 +3,9 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(gdart VERSION 2.8.2)
+project(gdart VERSION 3.0.0)
 
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/ImportPopup.cpp src/SelectPopup.cpp src/ResizeBar.cpp src/Logo.cpp src/Place.cpp src/Converter.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
+add_library(${PROJECT_NAME} SHARED src/main.cpp src/ImportPopup.cpp src/SelectPopup.cpp src/ResizeBar.cpp src/Logo.cpp src/Place.cpp src/Spread.cpp src/Converter.cpp src/Shapes.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
 target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX)
 
 if (NOT DEFINED ENV{GEODE_SDK})
@@ -115,7 +115,10 @@ target_link_options(${PROJECT_NAME} PRIVATE LINKER:/DELAYLOAD:mfplat.dll LINKER:
 # The converter on its own, for testing without the game: configure with -DPIXTEST=ON.
 option(PIXTEST "Build the converter test program" OFF)
 if (PIXTEST)
-    add_executable(pixtest test/main.cpp src/Converter.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
+    add_executable(pixtest test/main.cpp src/Converter.cpp src/Shapes.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
     target_compile_definitions(pixtest PRIVATE NOMINMAX)
     target_link_libraries(pixtest ${VIDEO_LIBS})
+
+    add_executable(spreadtest test/spread.cpp src/Spread.cpp)
+    target_compile_definitions(spreadtest PRIVATE NOMINMAX)
 endif()

@@ -16,7 +16,7 @@ namespace {
     constexpr float kLeft = 176.f, kRight = 338.f;  // the settings
     CCPoint const kPreviewMiddle{88.f, 113.f};
     constexpr float kBarWidth = kRight - kLeft, kBarHeight = 6.f;
-    constexpr float kRow = 14.6f;                   // on the advanced page
+    constexpr float kRow = 13.0f;                   // on the advanced page
     constexpr int kMany = 40000;                    // objects that make most PCs slow
 }
 
@@ -41,8 +41,9 @@ bool ImportPopup::init(EditorUI* ui, Function<void()> done) {
     if (!Popup::init(kWidth, kHeight, "GJ_square05.png")) return false;
     m_ui = ui;
     m_done = std::move(done);
-    m_level = std::clamp(Mod::get()->getSavedValue<float>("auto-detail", 6.f), -3.f, 10.f);
+    m_level = std::clamp(Mod::get()->getSavedValue<float>("auto-detail", 6.f), -3.f, pix::kEverything);
     m_options.quality = std::clamp(Mod::get()->getSavedValue<float>("pixel-quality", 10.f), 0.f, 10.f);
+    m_spread = Mod::get()->getSavedValue<bool>("spread-objects", true);
     // The logo sits on the top edge of the window.
     m_logo = Logo::create(92.f);
     if (m_logo) {
@@ -168,7 +169,8 @@ void ImportPopup::showPage(bool advanced) {
             updateValues();
             changed();
         });
-        else addSlider(151.f, -3.f, 10.f, 0.f, m_level, [this](SliderNode*, float value) {
+        else addSlider(151.f, -3.f, pix::kEverything, 0.f, m_level, [this](SliderNode*, float value) {
+            if (value > 10.f) value = value > 10.6f ? pix::kEverything : 10.f;  // one more step at the very end
             if (std::abs(value - m_level) < .001f) return;
             m_level = value;
             m_auto = true;
@@ -188,7 +190,7 @@ void ImportPopup::showPage(bool advanced) {
         updateValues();
         return;
     }
-    float y = 175.f + kRow;
+    float y = 176.5f + kRow;
     auto next = [&y] { return y -= kRow; };
     if (m_options.pixelArt) addPixelSize(next());
     else {
@@ -201,6 +203,7 @@ void ImportPopup::showPage(bool advanced) {
     if (m_image && m_image->frames.size() > 1) addNumber("Max frames", "All", 0, 600, next(), m_options.maxFrames);
     addToggle("Remove background", next(), m_options.removeBackground);
     if (m_options.removeBackground) addToggle("Clear gaps inside", next(), m_options.clearGaps);
+    addToggle("Spread objects", next(), m_spread);
 }
 
 void ImportPopup::addText(char const* text, float y) {
@@ -286,6 +289,11 @@ CCMenuItemToggler* ImportPopup::addToggle(char const* text, float y, bool& value
     addText(text, y);
     auto toggle = CCMenuItemExt::createTogglerWithStandardSprites(m_advanced ? .36f : .55f, [this, &value](CCMenuItemToggler*) {
         value = !value;
+        if (&value == &m_spread) {
+            Mod::get()->setSavedValue<bool>("spread-objects", value);
+            showCount();
+            return;
+        }
         if (&value == &m_options.pixelArt) m_fresh = true;
         if (&value == &m_options.pixelArt || &value == &m_options.removeBackground) {
             // Other settings belong to it. The page cannot be replaced while its own button is still at work.
@@ -303,8 +311,8 @@ CCMenuItemToggler* ImportPopup::addToggle(char const* text, float y, bool& value
 
 void ImportPopup::updateValues() {
     if (m_levelText) {
-        char const* words[] = {"Bare minimum", "Lowest", "Very low", "Low", "Medium", "High", "Very high", "Maximum"};
-        int word = m_level < -1.f ? 0 : m_level < 1.f ? 1 : m_level < 2.5f ? 2 : m_level < 4.5f ? 3 : m_level < 6.5f ? 4 : m_level < 8.f ? 5 : m_level < 9.5f ? 6 : 7;
+        char const* words[] = {"Bare minimum", "Lowest", "Very low", "Low", "Medium", "High", "Very high", "Maximum", "Everything"};
+        int word = m_level < -1.f ? 0 : m_level < 1.f ? 1 : m_level < 2.5f ? 2 : m_level < 4.5f ? 3 : m_level < 6.5f ? 4 : m_level < 8.f ? 5 : m_level < 9.5f ? 6 : m_level < 10.5f ? 7 : 8;
         std::string text = m_auto ? words[word] : "Custom";
         if (float q = m_options.quality; m_options.pixelArt) text = q >= 10 ? "Pixel perfect" : q >= 7.5f ? "Very high" : q >= 5 ? "High" : q >= 2.5f ? "Medium" : "Low";
         m_levelText->setString(text.c_str());
@@ -344,6 +352,7 @@ void ImportPopup::pick() {
             if (work) *work = pix::kStop;
         }
         m_loading = true;
+        m_live = nullptr;
         if (m_busy) m_stale = true;
         auto progress = m_reading = startBar("Reading the file");
         int id = ++m_loadID;
@@ -416,6 +425,7 @@ void ImportPopup::refresh(float) {
         // The running work has outdated settings. It stops soon and finished() starts over.
         m_again = true;
         if (m_working) *m_working = pix::kStop;
+        m_live = nullptr;
         startBar("Working on it");
         return;
     }
@@ -424,6 +434,8 @@ void ImportPopup::refresh(float) {
     auto progress = m_working = startBar("Working on it");
     auto setup = m_options;
     setup.autoLevel = m_auto ? m_level : pix::kManual;
+    setup.live = m_live = std::make_shared<pix::Live>();
+    m_liveSeen = 0;
     std::thread([this, progress, alive = m_alive, image = m_image, options = setup] {
         auto result = std::make_shared<pix::Result>(pix::convert(*image, options, progress.get()));
         queueInMainThread([this, alive, result] {
@@ -470,11 +482,20 @@ void ImportPopup::showPreview() {
             auto const& c = m_result->palette[pixels[i]];
             data[i * 4] = c.r, data[i * 4 + 1] = c.g, data[i * 4 + 2] = c.b, data[i * 4 + 3] = 255;
         }
+        int width = m_result->width, height = m_result->height;
+        bool const shapes = !m_result->shown.empty();
+        if (shapes) {
+            // The game expects colors that are multiplied by how solid they are.
+            data = m_result->shown[f], width = m_result->shownWidth, height = m_result->shownHeight;
+            for (size_t i = 0; i < data.size(); i++) {
+                if (i % 4 < 3) data[i] = static_cast<uint8_t>(data[i] * data[i | 3] / 255);
+            }
+        }
         auto texture = new CCTexture2D();
-        CCSize size(static_cast<float>(m_result->width), static_cast<float>(m_result->height));
-        bool ok = texture->initWithData(data.data(), kCCTexture2DPixelFormat_RGBA8888, m_result->width, m_result->height, size);
+        CCSize size(static_cast<float>(width), static_cast<float>(height));
+        bool ok = texture->initWithData(data.data(), kCCTexture2DPixelFormat_RGBA8888, width, height, size);
         // Large pictures are shown smaller than they are, which looks rough without smoothing.
-        if (ok) std::max(m_result->width, m_result->height) > 300 ? texture->setAntiAliasTexParameters() : texture->setAliasTexParameters();
+        if (ok) shapes || std::max(width, height) > 300 ? texture->setAntiAliasTexParameters() : texture->setAliasTexParameters();
         if (ok) m_frames.push_back(texture);
         texture->release();
         if (!ok) break;
@@ -488,6 +509,46 @@ void ImportPopup::showPreview() {
     if (m_frames.size() > 1 && m_frames.size() == m_result->delays.size()) this->schedule(schedule_selector(ImportPopup::play));
 }
 
+void ImportPopup::showLive() {
+    if (!m_live || !m_progress) return;
+    float const bar = std::clamp(m_progress->load(), 0.f, 1.f);
+    std::vector<uint8_t> data;
+    int width = 0, height = 0;
+    bool smooth = false;
+    {
+        std::lock_guard hold(m_live->lock);
+        bool const isNew = m_live->version != m_liveSeen;
+        int const percent = static_cast<int>(bar * 100);
+        if (!isNew && (m_live->order.empty() || percent == m_livePercent)) return;
+        if (isNew) m_liveFrom = bar;
+        m_liveSeen = m_live->version, m_livePercent = percent;
+        data = m_live->part((bar - m_liveFrom) / std::max(.01f, m_live->until - m_liveFrom));
+        width = m_live->width, height = m_live->height, smooth = m_live->smooth;
+    }
+    if (data.empty()) return;
+    for (size_t i = 0; i < data.size(); i++) {
+        if (i % 4 < 3) data[i] = static_cast<uint8_t>(data[i] * data[i | 3] / 255);
+    }
+    auto texture = new CCTexture2D();
+    CCSize size(static_cast<float>(width), static_cast<float>(height));
+    if (texture->initWithData(data.data(), kCCTexture2DPixelFormat_RGBA8888, width, height, size)) {
+        smooth || std::max(width, height) > 300 ? texture->setAntiAliasTexParameters() : texture->setAliasTexParameters();
+        if (!m_preview) {
+            m_preview = CCSprite::createWithTexture(texture);
+            m_preview->setPosition(kPreviewMiddle);
+            m_mainLayer->addChild(m_preview, 1);
+        }
+        else {
+            this->unschedule(schedule_selector(ImportPopup::play));  // that was the picture before
+            m_preview->setTexture(texture);
+            m_preview->setTextureRect({0, 0, size.width, size.height});
+        }
+        m_preview->setScale((kPreview - 12.f) / std::max(size.width, size.height));
+        m_hint->setVisible(false);
+    }
+    texture->release();
+}
+
 void ImportPopup::play(float dt) {
     if (!m_preview || !m_result || m_frames.size() != m_result->delays.size()) return;
     int total = std::accumulate(m_result->delays.begin(), m_result->delays.end(), 0);
@@ -499,7 +560,7 @@ void ImportPopup::play(float dt) {
 
 void ImportPopup::showCount() {
     if (!m_result || m_stale || m_loading) return;
-    int count = pix::countObjects(*m_result, m_blocks);
+    int count = pix::countObjects(*m_result, m_blocks, m_spread);
     std::string text = fmt::format("{} objects", count);
     if (m_result->pictures.size() > 1) {
         text += fmt::format(", {:.1f} s", std::accumulate(m_result->delays.begin(), m_result->delays.end(), 0) / 1000.f);
@@ -522,6 +583,7 @@ std::shared_ptr<std::atomic<float>> ImportPopup::startBar(char const* text) {
 
 void ImportPopup::moveBar(float dt) {
     if (!m_progress) return;
+    showLive();
     int before = static_cast<int>(m_shown * 100);
     m_shown += (std::clamp(m_progress->load(), 0.f, 1.f) - m_shown) * std::min(1.f, dt * 8);
     int percent = static_cast<int>(m_shown * 100);
@@ -552,7 +614,7 @@ void ImportPopup::import() {
         return;
     }
     if (!m_result) return setStatus("Choose another file first.", {255, 200, 100});
-    auto count = pix::place(m_ui, *m_result, m_blocks);
+    auto count = pix::place(m_ui, *m_result, m_blocks, m_spread);
     if (!count) return setStatus(count.unwrapErr(), {255, 120, 120});
     Notification::create(fmt::format("Placed {} objects", count.unwrap()), NotificationIcon::Success)->show();
     auto done = std::move(m_done);

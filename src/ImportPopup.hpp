@@ -50,6 +50,7 @@ protected:
     void refresh(float);   // starts a conversion in the background
     void finished(std::shared_ptr<pix::Result> result);
     void showPreview();
+    void showLive();       // the picture so far, while it is being made
     void play(float dt);   // runs the animation in the preview
     void showCount();
     // Follows work in the background until setStatus() says something else.
@@ -62,7 +63,7 @@ protected:
     geode::Function<void()> m_done;
     pix::Options m_options;
     float m_blocks = 8, m_level = 6;
-    bool m_auto = true, m_advanced = false, m_filling = false;
+    bool m_auto = true, m_advanced = false, m_filling = false, m_spread = true;
     cocos2d::CCNode* m_page = nullptr;
     cocos2d::CCMenu* m_pageMenu = nullptr;
     // Only there while their page is open.
@@ -94,6 +95,9 @@ protected:
     cocos2d::CCSprite* m_barGlint = nullptr;
     std::shared_ptr<std::atomic<float>> m_progress;  // shared with the thread that does the work
     std::shared_ptr<std::atomic<float>> m_reading, m_working;  // to stop what is not needed anymore
+    std::shared_ptr<pix::Live> m_live;  // filled by the thread that converts
+    int m_liveSeen = 0, m_livePercent = 0;
+    float m_liveFrom = 0;
     std::string m_barText;
     float m_shown = 0, m_glintTime = 0;
 };

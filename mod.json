@@ -5,7 +5,7 @@
 	},
 	"id": "zeronvi.gdart",
 	"name": "gdart",
-	"version": "v2.8.2",
+	"version": "v3.0.0",
 	"developer": "zeronvi",
 	"description": "An engine that converts images, GIFs, or videos to GD.",
 	"tags": [
