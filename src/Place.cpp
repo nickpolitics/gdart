@@ -17,6 +17,9 @@ namespace {
     // Tiny overlap, so no hairlines show between neighbors.
     constexpr float kOverlap = 0.06f;
     constexpr int kFirstGroup = 1000;
+    // Scattered art gets a text where the picture is going to be. It is gone as soon as the level is played.
+    constexpr int kMarkerObjects = 2;  // the text and the trigger that hides it
+    constexpr float kMarkerWidth = 250.f;  // about how wide the text is at its normal size
 
     float unitOf(pix::Result const& picture, float blocks) {
         return blocks * kBlock / std::max(picture.width, picture.height);
@@ -136,6 +139,29 @@ namespace {
 }
 
 namespace pix {
+    std::bitset<10000> scatterGroups(LevelEditorLayer* layer) {
+        std::bitset<10000> out;
+        for (auto object : CCArrayExt<GameObject*>(layer->m_objects)) {
+            if (object->m_objectID != kMoveTrigger) continue;
+            auto trigger = typeinfo_cast<EffectGameObject*>(object);
+            if (!trigger || !trigger->m_isSpawnTriggered || trigger->m_duration > 0) continue;
+            // They only ever go back down and to the left, in whole steps.
+            int const dx = static_cast<int>(std::lround(trigger->m_moveOffset.x)), dy = static_cast<int>(std::lround(trigger->m_moveOffset.y));
+            if (dx > 0 || dy > 0 || (!dx && !dy) || dx % kSpreadStep || dy % kSpreadStep) continue;
+            if (trigger->m_targetGroupID > 0 && trigger->m_targetGroupID < 10000) out.set(trigger->m_targetGroupID);
+        }
+        return out;
+    }
+
+    bool isScattered(GameObject* object, std::bitset<10000> const& groups) {
+        if (!object->m_isNoTouch || !object->m_groups || !std::ranges::contains(kShapes, object->m_objectID)) return false;
+        for (int n = 0; n < object->m_groupCount; n++) {
+            int const group = (*object->m_groups)[n];
+            if (group > 0 && group < 10000 && groups[group]) return true;
+        }
+        return false;
+    }
+
     int countObjects(Result const& picture, float blocks, bool spread) {
         if (picture.width <= 0 || picture.height <= 0) return 0;
         float unit = unitOf(picture, blocks);
@@ -152,6 +178,7 @@ namespace pix {
         auto plan = planSpread(points);
         int extra = plan.moveTriggers();
         if (extra > 0 && picture.delays.size() <= 1) extra++;  // one activator Spawn trigger for still images
+        if (extra > 0) extra += kMarkerObjects;
         return static_cast<int>(pieces.size()) + picture.triggers + extra;
     }
 
@@ -200,6 +227,7 @@ namespace pix {
         int begin = (moves || scattered) ? newGroup() : 0;
         std::vector<int> scatterGroups(plan.offsets.size(), 0);
         for (size_t b = 1; b < plan.offsets.size(); b++) scatterGroups[b] = newGroup();
+        int const marker = scattered ? newGroup() : 0;
         if (!enough) return Err("This level has not enough free groups left.");
 
         // Later frames get an editor layer of their own, so the first one stays visible while building.
@@ -280,6 +308,13 @@ namespace pix {
             };
 
             spawn(begin, 0, 0);
+            if (scattered) {
+                float const size = std::clamp(picture.width * unit * .6f / kMarkerWidth, .25f, 1.5f);
+                // On top of everything. 31 is the text "image center" in base64, 32 the size.
+                fmt::format_to(std::back_inserter(objects), "1,914,2,{:.1f},3,{:.1f},24,11,25,9999,121,1,64,1,67,1,32,{:.2f},57,{}.{},31,aW1hZ2UgY2VudGVy;",
+                    left + picture.width * unit / 2, bottom + picture.height * unit / 2, size, group, marker);
+                trigger(1049, fmt::format(",51,{}", marker), begin, false);
+            }
             for (size_t b = 1; b < plan.offsets.size(); b++) {
                 auto const off = plan.offsets[b];
                 std::string props = fmt::format(",51,{},10,0", scatterGroups[b]);
@@ -309,6 +344,8 @@ namespace pix {
         if (!created || !created->count()) return Err("The game did not create any objects.");
         auto placed = CCArray::create();
         placed->addObjectsFromArray(created);
+        // Linked, as with the button in the game: whoever clicks, moves or deletes one gets all, also what is hidden and the triggers.
+        if (placed->count() > 1) layer->groupStickyObjects(placed);
         layer->addToUndoList(UndoObject::createWithArray(placed, UndoCommand::Paste), false);
         layer->updateLevelColors();
 

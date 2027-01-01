@@ -27,6 +27,9 @@ namespace {
         for (size_t b = 1; b < plan.offsets.size(); b++) {
             check(plan.offsets[b].dx % pix::kSpreadStep == 0, label);
             check(plan.offsets[b].dy % pix::kSpreadStep == 0, label);
+            // Pieces only ever lie up and to the right of their place. The editor recognizes scattered art by its triggers going back down and left.
+            check(plan.offsets[b].dx >= 0 && plan.offsets[b].dy >= 0, label);
+            check(plan.offsets[b].dx > 0 || plan.offsets[b].dy > 0, label);
         }
 
         std::map<std::pair<int, int>, int> secCounts, blkCounts;
@@ -126,7 +129,22 @@ int main() {
         verifyDensityAndReassembly(pts, pix::kMaxPerCell, "extreme-40k");
     }
 
-    // 6. Trigger grid spacing
+    // 6. Tall picture that is only dense near its top: later buckets start far above the base when they wrap into a new column
+    {
+        std::vector<pix::Point> pts;
+        for (int i = 0; i < 40; i++) pts.push_back({45.f, 15.f + static_cast<float>(i) * 150.f});
+        for (int i = 0; i < 3000; i++) pts.push_back({45.f + static_cast<float>(i % 3) * 30.f, 6000.f});
+        auto plan = pix::planSpread(pts);
+        bool wrapped = false;
+        for (size_t b = 1; b < plan.offsets.size(); b++) {
+            wrapped = wrapped || plan.offsets[b].dx > 0;
+            check(plan.offsets[b].dx >= 0 && plan.offsets[b].dy >= 0, "tall wrap never shifts down or left");
+        }
+        check(wrapped, "tall picture wraps into another column");
+        verifyDensityAndReassembly(pts, pix::kMaxPerCell, "tall-wrap");
+    }
+
+    // 7. Trigger grid spacing
     {
         std::map<std::pair<int, int>, int> secCounts, blkCounts;
         for (int i = 0; i < 1000; i++) {

@@ -6,6 +6,7 @@
 #include <mutex>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,7 @@ namespace pix {
         int rank = 0;         // a rough try does not replace a better one
         std::vector<int> order;  // if not empty: the pixels appear in this order while the bar goes on to `until`
         float until = 1;
+        std::atomic<char const*> step = nullptr;  // what is being done right now, for the user to read
         // With only this part of the pixels, if they have an order.
         std::vector<uint8_t> part(float share) const {
             if (order.empty() || share >= 1) return rgba;
@@ -74,6 +76,8 @@ namespace pix {
     constexpr int kMostKeptMovie = 320;    // a movie up to this size does not have to be made a little smaller
     constexpr int kMostMovieArt = 400;     // pixel art is never made smaller, so it gets more room
 
+    struct Result;
+
     struct Options {
         int detail = 64;       // pixels on the longest side
         int colors = 16;       // 1 to kMostColors
@@ -90,6 +94,9 @@ namespace pix {
         bool slopes = true;    // stills that are not pixel art may use squares turned by 45 degrees
         int aim = 0;           // how many shapes there should be, 0: as many as there are rectangles
         std::shared_ptr<Live> live;  // to watch the picture being made
+        // How many objects a result really takes in the game, where large ones come in pieces and dense areas need more triggers.
+        // Only asked if there is a limit. Runs on the thread that converts.
+        std::function<int(Result const&)> placed;
         bool shapes = true;    // below the high levels, objects may have any angle and fade out
     };
 

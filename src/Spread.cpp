@@ -106,12 +106,13 @@ namespace {
         for (int b = 1; b < buckets; b++) {
             if (!used[b]) continue;
             float const needY = std::max(colTopY + kSpreadMargin, 0.f);
-            int dy = roundUpStep(needY - minY[b]);
+            // Never down, even if the bucket starts far above: what is scattered is recognized by triggers that go back down and left.
+            int dy = std::max(0, roundUpStep(needY - minY[b]));
             float const newTopY = maxY[b] + static_cast<float>(dy);
 
             if (colCount > 0 && newTopY > baseY + kMaxStackHeight) {
                 colDx = roundUpStep(colMaxX + kSpreadMargin - allMinX);
-                dy = roundUpStep(baseY - minY[b]);
+                dy = std::max(0, roundUpStep(baseY - minY[b]));
                 colTopY = maxY[b] + static_cast<float>(dy);
                 colMaxX = maxX[b] + static_cast<float>(colDx);
                 colCount = 1;

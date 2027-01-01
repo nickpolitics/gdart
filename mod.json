@@ -5,12 +5,26 @@
 	},
 	"id": "zeronvi.gdart",
 	"name": "gdart",
-	"version": "v3.0.0",
+	"version": "v3.1.0",
 	"developer": "zeronvi",
 	"description": "An engine that converts images, GIFs, or videos to GD.",
 	"tags": [
 		"editor"
 	],
+	"settings": {
+		"hide-scattered": {
+			"type": "bool",
+			"name": "Hide scattered pieces",
+			"description": "Dense art lies apart in the editor and comes together when you play. While you build, only the part at the image center is shown.",
+			"default": true
+		},
+		"save-imports": {
+			"type": "bool",
+			"name": "Save imports to the gallery",
+			"description": "Keeps everything you import on this PC, so you can place it again from the gallery without waiting.",
+			"default": true
+		}
+	},
 	"resources": {
 		"sprites": [
 			"resources/*.png"

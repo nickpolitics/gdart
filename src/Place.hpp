@@ -4,6 +4,8 @@
 
 #include <Geode/Geode.hpp>
 
+#include <bitset>
+
 namespace pix {
     constexpr int kSquare = 211;  // plain square, one block large, fully recolorable
     constexpr int kShapes[] = {kSquare, 1011, 1012, 1013};  // for each kind of Shape, all one block large and on the same texture as the square
@@ -17,4 +19,7 @@ namespace pix {
     geode::Result<int> place(EditorUI* ui, Result const& picture, float blocks, bool spread = true);
     // Objects it will take at this size: very large rectangles are cut up, and dense art may add Move triggers.
     int countObjects(Result const& picture, float blocks, bool spread = true);
+    // The groups of all art in the level that lies apart until it is played, and whether an object belongs to one of them.
+    std::bitset<10000> scatterGroups(LevelEditorLayer* layer);
+    bool isScattered(GameObject* object, std::bitset<10000> const& groups);
 }

@@ -190,6 +190,33 @@ void checkFlicker(pix::Animation const& source, pix::Result const& r) {
     }
 }
 
+static uint64_t fingerprint(pix::Result const& r) {
+    uint64_t hash = 14695981039346656037ull;
+    auto add = [&](auto value) {
+        unsigned char bytes[sizeof(value)];
+        std::memcpy(bytes, &value, sizeof(value));
+        for (unsigned char b : bytes) hash = (hash ^ b) * 1099511628211ull;
+    };
+    auto all = [&](auto const& list) {
+        add(list.size());
+        for (auto v : list) add(v);
+    };
+    add(r.width), add(r.height), add(r.triggers), add(r.opaque), add(r.detail), add(r.colors), add(r.simplify), add(r.shades), add(r.blocks);
+    add(r.difference), add(r.shapesBefore), add(r.shapesAfter), add(r.shownWidth), add(r.shownHeight);
+    all(r.palette), all(r.tones), all(r.pixels), all(r.delays);
+    for (auto const& v : r.pictures) all(v);
+    for (auto const& v : r.sets) all(v);
+    for (auto const& v : r.hiders) all(v);
+    for (auto const& v : r.hidersOf) all(v);
+    for (auto const& v : r.shown) all(v);
+    for (auto const& x : r.rects) {
+        add(x.x), add(x.y), add(x.w), add(x.h), add(x.color), add(x.layer), add(x.set), add(static_cast<char>(x.turned));
+        for (float g : x.grow) add(g);
+    }
+    for (auto const& s : r.shapes) add(s.kind), add(s.x), add(s.y), add(s.w), add(s.h), add(s.turn), add(s.tone), add(s.layer), add(s.set);
+    return hash;
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc < 7) return 2;
     std::string error;
@@ -239,6 +266,10 @@ int wmain(int argc, wchar_t** argv) {
     if (char const* save = std::getenv("PIXTEST_RAW")) {
         std::ofstream(save, std::ios::binary).write(reinterpret_cast<char const*>(source.frames[0].rgba.data()), static_cast<std::streamsize>(source.frames[0].rgba.size()));
         return std::printf("%dx%d\n", source.frames[0].width, source.frames[0].height), 0;
+    }
+    // PIXTEST_PLACED=1.3: as if the game needed 1.3 times as many objects, to see that the limit still holds.
+    if (char const* more = std::getenv("PIXTEST_PLACED")) {
+        options.placed = [by = std::atof(more)](pix::Result const& r) { return static_cast<int>(std::ceil((r.shapes.empty() ? r.rects.size() : r.shapes.size()) * by)) + r.triggers; };
     }
     std::printf("read in %lld ms | ", static_cast<long long>(reading));
     if (argc > 9) options.maxFrames = _wtoi(argv[9]);
@@ -297,6 +328,93 @@ int wmain(int argc, wchar_t** argv) {
     watch.join();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     if (!r.error.empty()) return std::printf("FAILED: %s\n", r.error.c_str()), 1;
+    // PIXTEST_HASH: one number for everything that gets placed or shown, to prove that a change to the code changes no result.
+    if (std::getenv("PIXTEST_HASH")) {
+        // PIXTEST_TRUE: how far it is from the file as the game draws it, in all frames, in 255ths. With a name it also saves the
+        // picture in the middle of the movie next to the original.
+        if (char const* name = std::getenv("PIXTEST_TRUE")) {
+            // The same part that the converter keeps, in a size that is quick to compare.
+            int x1 = 1 << 30, y1 = 1 << 30, x2 = -1, y2 = -1;
+            for (auto const& o : source.frames) {
+                for (int y = 0; y < o.height; y++) {
+                    for (int x = 0; x < o.width; x++) {
+                        if (o.rgba[(static_cast<size_t>(y) * o.width + x) * 4 + 3] >= 128) x1 = std::min(x1, x), x2 = std::max(x2, x), y1 = std::min(y1, y), y2 = std::max(y2, y);
+                    }
+                }
+            }
+            double sum = 0, count = 0;
+            size_t const middle = r.pictures.size() / 2;
+            int time = 0, from = 0;
+            size_t at = 0;
+            for (size_t f = 0; f < r.pictures.size(); time += r.delays[f++]) {
+                while (at + 1 < source.frames.size() && from + source.delays[at] <= time) from += source.delays[at++];
+                auto const& whole = source.frames[at];
+                pix::Image o{x2 - x1 + 1, y2 - y1 + 1, {}};
+                for (int y = y1; y <= y2; y++) {
+                    auto row = whole.rgba.begin() + (static_cast<ptrdiff_t>(y) * whole.width + x1) * 4;
+                    o.rgba.insert(o.rgba.end(), row, row + static_cast<ptrdiff_t>(o.width) * 4);
+                }
+                o = pix::shrink(o, 1000);
+                constexpr int kFine = 2;  // looks at four places in each pixel
+                int const w = o.width * kFine, h = o.height * kFine;
+                std::vector<float> seen(static_cast<size_t>(w) * h * 4);  // color and how solid it is
+                double const sx = static_cast<double>(w) / r.width, sy = static_cast<double>(h) / r.height;
+                if (r.shapes.empty()) {
+                    for (int y = 0; y < h; y++) {
+                        for (int x = 0; x < w; x++) {
+                            int const i = r.pictures[f][static_cast<size_t>((y + .5) / sy) * r.width + static_cast<size_t>((x + .5) / sx)];
+                            if (i < 0) continue;
+                            auto to = &seen[(static_cast<size_t>(y) * w + x) * 4];
+                            to[0] = r.palette[i].r, to[1] = r.palette[i].g, to[2] = r.palette[i].b, to[3] = 1;
+                        }
+                    }
+                }
+                for (auto const& s : r.shapes) {
+                    if (!r.sets.empty() && !r.sets[s.set][f]) continue;
+                    auto const c = pix::colorOf(s.tone);
+                    double const turn = s.turn / 180 * 3.14159265358979, cs = std::cos(turn), sn = std::sin(turn), hw = s.w / 2, hh = s.h / 2;
+                    double const rx = std::abs(cs) * hw + std::abs(sn) * hh, ry = std::abs(sn) * hw + std::abs(cs) * hh;
+                    int const top = std::max(0, static_cast<int>((s.y - ry) * sy)), end = std::min(h - 1, static_cast<int>((s.y + ry) * sy));
+                    int const first = std::max(0, static_cast<int>((s.x - rx) * sx)), last = std::min(w - 1, static_cast<int>((s.x + rx) * sx));
+                    for (int y = top; y <= end; y++) {
+                        for (int x = first; x <= last; x++) {
+                            double const dx = (x + .5) / sx - s.x, dy = (y + .5) / sy - s.y, u = (dx * cs + dy * sn) / hw, v = (dy * cs - dx * sn) / hh;
+                            if (std::abs(u) >= 1 || std::abs(v) >= 1) continue;
+                            float const a = pix::fadeOf(s.kind, static_cast<float>(u + 1) / 2, static_cast<float>(v + 1) / 2);
+                            auto to = &seen[(static_cast<size_t>(y) * w + x) * 4];
+                            to[0] += (c.r - to[0]) * a, to[1] += (c.g - to[1]) * a, to[2] += (c.b - to[2]) * a, to[3] += (1 - to[3]) * a;
+                        }
+                    }
+                }
+                std::vector<uint8_t> file;
+                if (f == middle) {
+                    file.resize(54 + static_cast<size_t>(o.width) * 2 * o.height * 4);
+                    auto put = [&](int to, int value) { std::memcpy(&file[to], &value, 4); };
+                    file[0] = 'B', file[1] = 'M', put(2, static_cast<int>(file.size())), put(10, 54), put(14, 40), put(18, o.width * 2), put(22, -o.height), file[26] = 1, file[28] = 32;
+                }
+                for (int y = 0; y < o.height; y++) {
+                    for (int x = 0; x < o.width; x++) {
+                        auto p = &o.rgba[(static_cast<size_t>(y) * o.width + x) * 4];
+                        float c[3] = {};
+                        // Black behind both. Fading ones already are mixed with it.
+                        for (int k = 0; k < kFine * kFine; k++) {
+                            for (int q = 0; q < 3; q++) c[q] += seen[(static_cast<size_t>(y * kFine + k / kFine) * w + x * kFine + k % kFine) * 4 + q] / (kFine * kFine);
+                        }
+                        for (int q = 0; q < 3; q++) {
+                            float const d = c[q] - static_cast<float>(p[q] * p[3]) / 255;
+                            sum += d * d, count++;
+                        }
+                        if (file.empty()) continue;
+                        auto to = &file[54 + (static_cast<size_t>(y) * o.width * 2 + x) * 4];
+                        for (int q = 0; q < 3; q++) to[q] = static_cast<uint8_t>(std::clamp(c[2 - q], 0.f, 255.f)), to[o.width * 4 + q] = static_cast<uint8_t>(p[2 - q] * p[3] / 255);
+                    }
+                }
+                if (!file.empty() && std::strlen(name) > 1) std::ofstream(name, std::ios::binary).write(reinterpret_cast<char const*>(file.data()), static_cast<std::streamsize>(file.size()));
+            }
+            std::printf("true %.2f | ", std::sqrt(sum / std::max(1., count)));
+        }        return std::printf("%lld ms | %zu rects, %zu shapes, %d triggers | %dx%d, %zu frames, off by %.5f | bar%s, pause %.1f | hash %016llx\n", static_cast<long long>(ms), r.rects.size(), r.shapes.size(), r.triggers,
+            r.width, r.height, r.pictures.size(), r.difference, marks.c_str(), pause, static_cast<unsigned long long>(fingerprint(r))), 0;
+    }
     int frames = static_cast<int>(r.pictures.size()), runs = 0;  // runs: what simple importers do, one object per run of equal pixels
     bool exact = r.delays.size() == r.pictures.size();
     for (int f = 0; f < frames; f++) {

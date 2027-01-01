@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Converter.hpp"
+#include "Eta.hpp"
 #include "Logo.hpp"
 
 #include <Geode/Geode.hpp>
@@ -39,7 +40,7 @@ protected:
     // What is found out about a file while it is read.
     struct File {
         pix::Animation image;
-        std::string error;
+        std::string error, name;
         pix::Grid grid;                  // only for pixel art
         std::vector<pix::Area> sprites;  // each on its own
         bool gaps = false;
@@ -58,6 +59,7 @@ protected:
     void moveBar(float dt);
     void setStatus(std::string const& text, cocos2d::ccColor3B color = {200, 200, 200});
     void import();
+    void openGallery();
 
     EditorUI* m_ui = nullptr;
     geode::Function<void()> m_done;
@@ -76,7 +78,7 @@ protected:
 
     std::shared_ptr<File> m_file;
     std::shared_ptr<pix::Animation> m_image;  // the one in m_file
-    CCNode *m_partButton = nullptr, *m_chooseButton = nullptr, *m_importButton = nullptr, *m_resizeButton = nullptr;
+    CCNode *m_partButton = nullptr, *m_chooseButton = nullptr, *m_importButton = nullptr, *m_resizeButton = nullptr, *m_galleryButton = nullptr;
     CCNode* m_panel = nullptr;  // behind the settings
     std::shared_ptr<pix::Result> m_result;
     // Background work reports back on the main thread and checks this first.
@@ -99,5 +101,6 @@ protected:
     int m_liveSeen = 0, m_livePercent = 0;
     float m_liveFrom = 0;
     std::string m_barText;
+    pix::Eta m_eta;
     float m_shown = 0, m_glintTime = 0;
 };

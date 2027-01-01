@@ -1,4 +1,5 @@
 #include "ImportPopup.hpp"
+#include "GalleryPopup.hpp"
 #include "Place.hpp"
 #include "ResizeBar.hpp"
 #include "SelectPopup.hpp"
@@ -18,6 +19,13 @@ namespace {
     constexpr float kBarWidth = kRight - kLeft, kBarHeight = 6.f;
     constexpr float kRow = 13.0f;                   // on the advanced page
     constexpr int kMany = 40000;                    // objects that make most PCs slow
+
+    // Small enough to see all of it above the ground while playing.
+    float usualBlocks(pix::Result const& picture) {
+        float longest = static_cast<float>(std::max(picture.width, picture.height));
+        float fits = std::min(6.f * longest / picture.height, 9.f * longest / picture.width);
+        return std::clamp(std::round(fits * 2.f) / 2.f, 1.f, 30.f);
+    }
 }
 
 ImportPopup* ImportPopup::create(EditorUI* ui, Function<void()> done) {
@@ -121,6 +129,7 @@ bool ImportPopup::init(EditorUI* ui, Function<void()> done) {
     m_pageSprite = addButton("Advanced", "GJ_button_05.png", kWidth - 38.f, kHeight - 16.f, .42f, [this] { showPage(!m_advanced); });
 
     m_partButton = addButton("Select part", "GJ_button_05.png", 52.f, kHeight - 16.f, .42f, [this] { selectPart(); })->getParent();
+    m_galleryButton = addButton("Gallery", "GJ_button_05.png", 44.f, kHeight - 16.f, .42f, [this] { openGallery(); })->getParent();
 
     showPage(false);
     return true;
@@ -137,6 +146,7 @@ void ImportPopup::arrange() {
     for (CCNode* node : std::initializer_list<CCNode*>{m_panel, m_page, m_pageMenu, m_importButton, m_pageSprite->getParent()}) node->setVisible(ready);
     // Most files are one picture. With several sprites it is likely that only one of them is wanted.
     m_partButton->setVisible(ready && (m_advanced || (m_image->frames.size() == 1 && m_file->sprites.size() > 1)));
+    m_galleryButton->setVisible(!m_partButton->isVisible());  // the same spot
     m_importButton->setPositionX(m_resizeButton ? 290.f : 257.f);
     m_chooseButton->setPositionX(ready ? (m_resizeButton ? 66.f : 88.f) : m_resizeButton ? 122.f : kWidth / 2);
     if (m_resizeButton) m_resizeButton->setPositionX(ready ? 182.f : 236.f);
@@ -291,7 +301,8 @@ CCMenuItemToggler* ImportPopup::addToggle(char const* text, float y, bool& value
         value = !value;
         if (&value == &m_spread) {
             Mod::get()->setSavedValue<bool>("spread-objects", value);
-            showCount();
+            if (m_options.maxObjects) changed();  // the triggers for it count as well
+            else showCount();
             return;
         }
         if (&value == &m_options.pixelArt) m_fresh = true;
@@ -358,6 +369,7 @@ void ImportPopup::pick() {
         int id = ++m_loadID;
         std::thread([this, id, progress, alive = m_alive, wide = path->native()] {
             auto file = std::make_shared<File>();
+            file->name = utils::string::wideToUtf8(std::filesystem::path(wide).stem().native());
             file->image = pix::load(wide, file->error, progress.get());
             if (file->error.empty() && *progress < pix::kStop) {
                 file->grid = pix::findGrid(file->image);
@@ -434,6 +446,9 @@ void ImportPopup::refresh(float) {
     auto progress = m_working = startBar("Working on it");
     auto setup = m_options;
     setup.autoLevel = m_auto ? m_level : pix::kManual;
+    setup.placed = [fresh = m_fresh, blocks = m_blocks, spread = m_spread](pix::Result const& r) {
+        return pix::countObjects(r, fresh ? usualBlocks(r) : blocks, spread);
+    };
     setup.live = m_live = std::make_shared<pix::Live>();
     m_liveSeen = 0;
     std::thread([this, progress, alive = m_alive, image = m_image, options = setup] {
@@ -454,12 +469,9 @@ void ImportPopup::finished(std::shared_ptr<pix::Result> result) {
     if (!m_result) return setStatus(result->error, {255, 120, 120});
     if (m_auto && !m_options.pixelArt) showChosen();
     if (m_fresh) {
-        // Small enough to see all of it above the ground while playing.
         m_fresh = false;
         if (m_logo) m_logo->replay();
-        float longest = static_cast<float>(std::max(m_result->width, m_result->height));
-        float fits = std::min(6.f * longest / m_result->height, 9.f * longest / m_result->width);
-        m_blocks = std::clamp(std::round(fits * 2.f) / 2.f, 1.f, 30.f);
+        m_blocks = usualBlocks(*m_result);
         if (m_blocksSlider) m_blocksSlider->setValue(m_blocks);
         updateValues();
     }
@@ -541,9 +553,12 @@ void ImportPopup::showLive() {
         else {
             this->unschedule(schedule_selector(ImportPopup::play));  // that was the picture before
             m_preview->setTexture(texture);
-            m_preview->setTextureRect({0, 0, size.width, size.height});
+            // In points, not pixels. With large textures one point is several pixels.
+            auto const points = texture->getContentSize();
+            m_preview->setTextureRect({0, 0, points.width, points.height});
         }
-        m_preview->setScale((kPreview - 12.f) / std::max(size.width, size.height));
+        auto const shown = m_preview->getContentSize();
+        m_preview->setScale((kPreview - 12.f) / std::max(shown.width, shown.height));
         m_hint->setVisible(false);
     }
     texture->release();
@@ -565,6 +580,7 @@ void ImportPopup::showCount() {
     if (m_result->pictures.size() > 1) {
         text += fmt::format(", {:.1f} s", std::accumulate(m_result->delays.begin(), m_result->delays.end(), 0) / 1000.f);
     }
+    if (m_options.maxObjects && count > m_options.maxObjects) return setStatus(text + " - over your limit", {255, 200, 100});
     if (count > kMany) return setStatus(text + " - may lag, try less detail", {255, 200, 100});
     setStatus(text, {150, 255, 150});
 }
@@ -574,6 +590,7 @@ std::shared_ptr<std::atomic<float>> ImportPopup::startBar(char const* text) {
     setStatus(m_barText + "... 0%");
     m_progress = std::make_shared<std::atomic<float>>(0.f);
     m_shown = 0;
+    m_eta = {};
     m_bar->setVisible(true);
     m_status->setPositionY(62.f);
     this->schedule(schedule_selector(ImportPopup::moveBar));
@@ -584,10 +601,16 @@ std::shared_ptr<std::atomic<float>> ImportPopup::startBar(char const* text) {
 void ImportPopup::moveBar(float dt) {
     if (!m_progress) return;
     showLive();
-    int before = static_cast<int>(m_shown * 100);
+    m_eta.add(std::clamp(m_progress->load(), 0.f, 1.f), dt);
     m_shown += (std::clamp(m_progress->load(), 0.f, 1.f) - m_shown) * std::min(1.f, dt * 8);
-    int percent = static_cast<int>(m_shown * 100);
-    if (percent != before) m_status->setString(fmt::format("{}... {}%", m_barText, percent).c_str());
+    // What it is doing right now, how far it is and how long it takes.
+    char const* const step = m_live && m_progress == m_working ? m_live->step.load() : nullptr;
+    auto text = fmt::format("{}... {}%", step ? step : m_barText.c_str(), static_cast<int>(m_shown * 100));
+    if (auto const time = m_eta.text(); !time.empty()) text += ", " + time;
+    if (text != m_status->getString()) {
+        m_status->setString(text.c_str());
+        m_status->limitLabelWidth(kRight - kLeft + 8.f, .75f, .1f);
+    }
     m_barFill->setContentWidth(std::max(kBarHeight, kBarWidth * m_shown) * 10);
     if (!m_barGlint) return;
     m_glintTime = std::fmod(m_glintTime + dt / 1.3f, 1.f);
@@ -616,8 +639,19 @@ void ImportPopup::import() {
     if (!m_result) return setStatus("Choose another file first.", {255, 200, 100});
     auto count = pix::place(m_ui, *m_result, m_blocks, m_spread);
     if (!count) return setStatus(count.unwrapErr(), {255, 120, 120});
+    GalleryPopup::keep(m_file->name, *m_result, m_blocks, m_spread, count.unwrap());
     Notification::create(fmt::format("Placed {} objects", count.unwrap()), NotificationIcon::Success)->show();
     auto done = std::move(m_done);
     this->onClose(nullptr);
     if (done) done();
+}
+
+void ImportPopup::openGallery() {
+    auto popup = GalleryPopup::create(m_ui, [this, alive = m_alive] {
+        if (!*alive) return;
+        auto done = std::move(m_done);
+        this->onClose(nullptr);
+        if (done) done();
+    });
+    if (popup) popup->show();
 }

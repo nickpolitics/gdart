@@ -17,11 +17,15 @@ namespace {
 }
 
 bool ResizeBar::canResize(EditorUI* ui) {
+    // Dense art lies apart in the editor and is put together by Move triggers with fixed ways. Another size would break that,
+    // also if only the art is selected and its triggers are not.
+    auto const scattered = pix::scatterGroups(ui->m_editorLayer);
     int count = 0;
     for (auto object : CCArrayExt<GameObject*>(ui->m_selectedObjects)) {
-        // Scattered art uses Move triggers with fixed offsets; naive resizing would desync them.
         if (object->m_objectID == pix::kMoveTrigger) return false;
-        if (isArt(object)) count++;
+        if (!isArt(object)) continue;
+        if (pix::isScattered(object, scattered)) return false;
+        count++;
     }
     return count > 1;
 }

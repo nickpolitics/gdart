@@ -3,10 +3,13 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(gdart VERSION 3.0.0)
+project(gdart VERSION 3.1.0)
 
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/ImportPopup.cpp src/SelectPopup.cpp src/ResizeBar.cpp src/Logo.cpp src/Place.cpp src/Spread.cpp src/Converter.cpp src/Shapes.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
+add_library(${PROJECT_NAME} SHARED src/main.cpp src/ImportPopup.cpp src/GalleryPopup.cpp src/Saved.cpp src/SelectPopup.cpp src/ResizeBar.cpp src/Logo.cpp src/Place.cpp src/Spread.cpp src/Converter.cpp src/Shapes.cpp src/Work.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
 target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX)
+# RelWithDebInfo comes with /Ob1, which leaves small functions out of line. That makes the converter much slower.
+set(FAST_BUILD /O2 /Ob2)
+target_compile_options(${PROJECT_NAME} PRIVATE ${FAST_BUILD})
 
 if (NOT DEFINED ENV{GEODE_SDK})
     message(FATAL_ERROR "GEODE_SDK is not set. Install the Geode SDK first: https://docs.geode-sdk.org/getting-started/")
@@ -104,7 +107,7 @@ target_include_directories(vpxdec PUBLIC third_party/libvpx PRIVATE third_party/
 if (CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
     target_compile_options(vpxdec PRIVATE -O2 -w)
 else()
-    target_compile_options(vpxdec PRIVATE /O2 /w)
+    target_compile_options(vpxdec PRIVATE ${FAST_BUILD} /w)
 endif()
 
 # Media Foundation decodes MP4. Some Windows editions lack it, so it is only loaded when a video is opened.
@@ -115,10 +118,23 @@ target_link_options(${PROJECT_NAME} PRIVATE LINKER:/DELAYLOAD:mfplat.dll LINKER:
 # The converter on its own, for testing without the game: configure with -DPIXTEST=ON.
 option(PIXTEST "Build the converter test program" OFF)
 if (PIXTEST)
-    add_executable(pixtest test/main.cpp src/Converter.cpp src/Shapes.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
-    target_compile_definitions(pixtest PRIVATE NOMINMAX)
-    target_link_libraries(pixtest ${VIDEO_LIBS})
+    add_library(converter STATIC src/Converter.cpp src/Shapes.cpp src/Work.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
+    target_compile_definitions(converter PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(converter PRIVATE ${FAST_BUILD})
+    target_link_libraries(converter PUBLIC ${VIDEO_LIBS})
+
+    add_executable(pixtest test/main.cpp)
+    target_link_libraries(pixtest converter)
+
+    # Experiments, to find out whether an idea is worth it. Each one says at its top how to use it.
+    foreach (name motion scale shapes tracks triggers)
+        add_executable(${name}test test/${name}.cpp)
+        target_link_libraries(${name}test converter)
+    endforeach()
 
     add_executable(spreadtest test/spread.cpp src/Spread.cpp)
     target_compile_definitions(spreadtest PRIVATE NOMINMAX)
+    add_executable(etatest test/eta.cpp)
+    add_executable(savedtest test/saved.cpp src/Saved.cpp)
+    target_link_libraries(savedtest converter)
 endif()
