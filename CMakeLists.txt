@@ -8,7 +8,11 @@ project(gdart VERSION 3.1.0)
 add_library(${PROJECT_NAME} SHARED src/main.cpp src/ImportPopup.cpp src/GalleryPopup.cpp src/Saved.cpp src/SelectPopup.cpp src/ResizeBar.cpp src/Logo.cpp src/Place.cpp src/Spread.cpp src/Converter.cpp src/Shapes.cpp src/Work.cpp src/PixelArt.cpp src/Load.cpp src/WebP.cpp src/Video.cpp)
 target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX)
 # RelWithDebInfo comes with /Ob1, which leaves small functions out of line. That makes the converter much slower.
-set(FAST_BUILD /O2 /Ob2)
+if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+    set(FAST_BUILD -O2)  # clang++, which GitHub builds with, does not know the other names
+else()
+    set(FAST_BUILD /O2 /Ob2)
+endif()
 target_compile_options(${PROJECT_NAME} PRIVATE ${FAST_BUILD})
 
 if (NOT DEFINED ENV{GEODE_SDK})

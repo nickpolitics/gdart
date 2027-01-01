@@ -12,6 +12,13 @@
 		"editor"
 	],
 	"settings": {
+		"button-style": {
+			"type": "string",
+			"name": "Button style",
+			"description": "How the gdart button in the editor's pause menu looks: a button like the ones above it, or the animated hand-drawn logo.",
+			"default": "GD button",
+			"one-of": ["GD button", "Logo"]
+		},
 		"hide-scattered": {
 			"type": "bool",
 			"name": "Hide scattered pieces",
